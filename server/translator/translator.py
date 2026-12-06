@@ -155,6 +155,17 @@ def _extract_int_key(raw_key: Any) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if callable ``fn`` accepts keyword argument ``kwarg`` (or ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def _parse_translation_json(raw: str) -> dict[int, str]:
     """Robustly extract {bubble_id: translated_text} from LLM JSON output."""
     if not raw or not raw.strip():
@@ -438,6 +449,14 @@ class DialogueTranslator:
             )
         return sections
 
+    def _resolve_jp_honorifics(self, jp_honorifics: str | None) -> Literal["keep", "adapt"]:
+        raw = str(
+            jp_honorifics
+            if jp_honorifics is not None
+            else getattr(self.cfg, "jp_honorifics", "keep")
+        ).strip().lower()
+        return "adapt" if raw == "adapt" else "keep"
+
     def _build_primary_messages(
         self,
         bubbles: list[tuple[int, str]],
@@ -447,8 +466,10 @@ class DialogueTranslator:
         bubble_types: dict[int, str] | None = None,
         known_names: list[str] | None = None,
         max_context_pairs: int = 6,
+        jp_honorifics: str | None = None,
     ) -> list[dict[str, str]]:
-        # Keep system prompt completely static per language so llama.cpp reuses KV-cache prefix across chunks.
+        # Keep system prompt completely static per (language, honorific_mode) so llama.cpp reuses KV-cache prefix across chunks.
+        honorific_mode = self._resolve_jp_honorifics(jp_honorifics)
         source_label = "Japanese manga" if lang == "ja" else "Korean manhwa"
         if lang == "ja":
             subject_rule = (
@@ -456,10 +477,22 @@ class DialogueTranslator:
                 "(e.g., '好き'/'好きです' -> 'I like you.'/'I love you.', '俺も' -> 'Me too.', "
                 "'片思いしていた' -> 'I had a one-sided crush.')."
             )
+            if honorific_mode == "adapt":
+                honorific_clause = (
+                    " Adapt or remove Japanese honorific suffixes ('-san'/'-kun'/'-chan'/'-senpai'/'-sensei'/'-sama') "
+                    "into natural English equivalents (e.g., first name alone, 'Mr./Ms.', 'Teacher', or natural tone) "
+                    "instead of keeping Japanese suffixes on names."
+                )
+            else:
+                honorific_clause = (
+                    " Preserve Japanese honorific suffixes ('-san'/'-kun'/'-chan'/'-senpai'/'-sensei'/'-sama') "
+                    "on character names when present in the Japanese text, while keeping all other words strictly English."
+                )
             idiom_rule = (
                 "Translate idioms and colloquialisms into natural English "
                 "(e.g., 'こういうの久々だな…' -> \"It's been a while since we did this...\", "
                 "'三軍' -> 'bottom tier', 'ｗ'/'ｗｗ' -> 'lol'/'haha' or natural tone, NEVER bare 'w')."
+                f"{honorific_clause}"
             )
             sigh_example = "'ちょっ ちょっと待って' -> 'W-Wait a second!', 'んん…' -> 'Mmh...'"
             name_rule = (
@@ -575,8 +608,22 @@ class DialogueTranslator:
         context: list[tuple[str, str]] | None = None,
         known_names: list[str] | None = None,
         max_context_pairs: int = 6,
+        jp_honorifics: str | None = None,
     ) -> list[dict[str, str]]:
+        honorific_mode = self._resolve_jp_honorifics(jp_honorifics)
         src_name = "Japanese" if lang == "ja" else "Korean"
+        honorific_notice = ""
+        if lang == "ja":
+            if honorific_mode == "adapt":
+                honorific_notice = (
+                    " Adapt or remove Japanese honorific suffixes ('-san'/'-kun'/'-chan'/'-senpai'/'-sensei'/'-sama') "
+                    "into natural English equivalents."
+                )
+            else:
+                honorific_notice = (
+                    " Preserve Japanese honorific suffixes ('-san'/'-kun'/'-chan'/'-senpai'/'-sensei'/'-sama') "
+                    "on character names when present while keeping all other words strictly English."
+                )
         romaji_examples = (
             "'ちょっ ちょっと待って' -> 'W-Wait a second!', NEVER 'Chotto matte'; "
             "'ここじゃやだ' -> 'Not here!', NEVER 'Koko ja yada'"
@@ -603,6 +650,7 @@ class DialogueTranslator:
             "and NEVER spell ellipses as 'Dot dot' (use '...'). "
             "Keep proper character names consistent in Latin letters, while translating all spoken words, titles, and SFX "
             "into natural English without omission, commentary, or refusal."
+            f"{honorific_notice}"
             f"{non_english_notice} "
             "Return ONLY a valid JSON object mapping each string ID to its English translation."
         )
@@ -635,11 +683,25 @@ class DialogueTranslator:
         context: list[tuple[str, str]] | None = None,
         known_names: list[str] | None = None,
         max_context_pairs: int = 6,
+        jp_honorifics: str | None = None,
     ) -> tuple[str | None, bool]:
         """Compact single-bubble natural English retry returning (translation_or_none, was_refusal)."""
         if cancel_event is not None and cancel_event.is_set():
             return None, False
+        honorific_mode = self._resolve_jp_honorifics(jp_honorifics)
         src_name = "Japanese" if lang == "ja" else "Korean"
+        honorific_notice = ""
+        if lang == "ja":
+            if honorific_mode == "adapt":
+                honorific_notice = (
+                    " Adapt or remove Japanese honorific suffixes ('-san'/'-kun'/'-chan'/'-senpai'/'-sensei'/'-sama') "
+                    "into natural English equivalents."
+                )
+            else:
+                honorific_notice = (
+                    " Preserve Japanese honorific suffixes ('-san'/'-kun'/'-chan'/'-senpai'/'-sensei'/'-sama') "
+                    "on character names when present while keeping all other words strictly English."
+                )
         sigh_ex = (
             "'ちょっ ちょっと待って' -> 'W-Wait a second!'"
             if lang == "ja"
@@ -660,7 +722,8 @@ class DialogueTranslator:
             f"and preserve stutters/sighs naturally (e.g. {sigh_ex}). "
             f"NEVER output Chinese, Japanese, or Korean characters, and NEVER output {src_name} Romaji "
             f"({anti_ex}). "
-            "Keep character names consistent in Latin letters, and translate all dialogue, titles, and SFX into English. "
+            "Keep character names consistent in Latin letters, and translate all dialogue, titles, and SFX into English."
+            f"{honorific_notice} "
             f'Return ONLY a valid JSON object with key "{bid}".'
         )
         parts = self._format_context_sections(
@@ -718,6 +781,7 @@ class DialogueTranslator:
         context: list[tuple[str, str]] | None = None,
         known_names: list[str] | None = None,
         max_context_pairs: int = 6,
+        jp_honorifics: str | None = None,
     ) -> str | None:
         """Compact single-bubble natural English retry (max_tokens=96, zero Romaji)."""
         candidate, _ = await self._translate_single_bubble_english_checked(
@@ -729,6 +793,7 @@ class DialogueTranslator:
             context=context,
             known_names=known_names,
             max_context_pairs=max_context_pairs,
+            jp_honorifics=jp_honorifics,
         )
         return candidate
 
@@ -986,6 +1051,7 @@ class DialogueTranslator:
         provider_tracker: list[str],
         chunk_label: str = "1/1",
         allow_uncensored_escalation: bool = True,
+        jp_honorifics: str | None = None,
     ) -> dict[int, str]:
         """Translate a chunk on local llama-server with Shisa -> ja_uncensored safety net on refusals."""
         if not chunk or (cancel_event is not None and cancel_event.is_set()):
@@ -1009,6 +1075,7 @@ class DialogueTranslator:
             bubble_types=bubble_types,
             known_names=known_names if use_story_context else None,
             max_context_pairs=max_context_pairs,
+            jp_honorifics=jp_honorifics,
         )
 
         chunk_resolved: dict[int, str] = {}
@@ -1113,6 +1180,7 @@ class DialogueTranslator:
                 context=retry_context if use_story_context else None,
                 known_names=retry_names if use_story_context else None,
                 max_context_pairs=max_context_pairs,
+                jp_honorifics=jp_honorifics,
             )
             raw_retry = await self._invoke_llm(
                 retry_messages,
@@ -1155,6 +1223,7 @@ class DialogueTranslator:
                     context=retry_context if use_story_context else None,
                     known_names=retry_names if use_story_context else None,
                     max_context_pairs=max_context_pairs,
+                    jp_honorifics=jp_honorifics,
                 )
                 if cancel_event is not None and cancel_event.is_set():
                     break
@@ -1169,6 +1238,7 @@ class DialogueTranslator:
                             context=retry_context if use_story_context else None,
                             known_names=retry_names if use_story_context else None,
                             max_context_pairs=max_context_pairs,
+                            jp_honorifics=jp_honorifics,
                         )
                 if cancel_event is not None and cancel_event.is_set():
                     break
@@ -1196,6 +1266,7 @@ class DialogueTranslator:
                 context=retry_context if use_story_context else None,
                 known_names=retry_names if use_story_context else None,
                 max_context_pairs=max_context_pairs,
+                jp_honorifics=jp_honorifics,
             )
             if cancel_event is not None and cancel_event.is_set():
                 return chunk_resolved
@@ -1210,6 +1281,7 @@ class DialogueTranslator:
                         context=retry_context if use_story_context else None,
                         known_names=retry_names if use_story_context else None,
                         max_context_pairs=max_context_pairs,
+                        jp_honorifics=jp_honorifics,
                     )
             if cancel_event is not None and cancel_event.is_set():
                 return chunk_resolved
@@ -1244,6 +1316,7 @@ class DialogueTranslator:
         bubble_boxes: dict[int, Any] | None = None,
         translation_mode: str | None = None,
         on_provider: ProviderCallback | None = None,
+        jp_honorifics: str | None = None,
     ) -> dict[int, str]:
         """Translate page bubbles with Dynamic Hybrid Gemini Vision <-> Local routing and shared sliding context."""
         if not bubbles:
@@ -1257,6 +1330,7 @@ class DialogueTranslator:
                 if ks and vs:
                     merged_glossary[ks] = vs
 
+        resolved_honorifics = self._resolve_jp_honorifics(jp_honorifics)
         use_story_context = bool(getattr(self.cfg, "use_story_context", True))
         max_context_pairs = max(0, int(getattr(self.cfg, "max_context_pairs", 6)))
         local_chunk_size = max(1, int(getattr(self.cfg, "llm_chunk_size", 12)))
@@ -1310,6 +1384,7 @@ class DialogueTranslator:
                     on_provider=on_provider,
                     provider_tracker=provider_tracker,
                     chunk_label=f"{chunk_idx + 1}/{len(chunks)}",
+                    jp_honorifics=resolved_honorifics,
                 )
                 resolved.update(chunk_resolved)
                 if cancel_event is not None and cancel_event.is_set():
@@ -1322,6 +1397,8 @@ class DialogueTranslator:
                 raise GeminiUnavailableError("Gemini API key is not configured for gemini mode")
             chunks = [bubbles[i : i + gemini_chunk_size] for i in range(0, len(bubbles), gemini_chunk_size)]
             last_gem_provider = ""
+            gem_accepts_honorifics = _accepts_kwarg(gem.translate_chunk, "jp_honorifics")
+            gem_accepts_on_bubble = _accepts_kwarg(gem.translate_chunk, "on_bubble")
             for chunk_idx, chunk in enumerate(chunks):
                 if cancel_event is not None and cancel_event.is_set():
                     break
@@ -1329,21 +1406,35 @@ class DialogueTranslator:
                 preview_model = active_models[0] if active_models else "gemini"
                 await self._notify_provider(f"gemini:{preview_model}", on_provider, provider_tracker)
 
+                streamed_ids: set[int] = set()
+
+                async def _gem_on_bubble(bid: int, text: str, final: bool) -> None:
+                    if on_bubble is None or (cancel_event is not None and cancel_event.is_set()):
+                        return
+                    if bid in streamed_ids:
+                        return
+                    streamed_ids.add(bid)
+                    await on_bubble(bid, text, final)
+
+                gem_kwargs: dict[str, Any] = {
+                    "glossary": merged_glossary,
+                    "context": rolling_context if use_story_context else [],
+                    "known_names": known_names if use_story_context else None,
+                    "bubble_types": bubble_types,
+                    "max_context_pairs": max_context_pairs,
+                    "image": image,
+                    "bubble_boxes": bubble_boxes,
+                    "cancel_event": cancel_event,
+                }
+                if gem_accepts_honorifics:
+                    gem_kwargs["jp_honorifics"] = resolved_honorifics
+                if on_bubble is not None and gem_accepts_on_bubble:
+                    gem_kwargs["on_bubble"] = _gem_on_bubble
+
                 valid_gem: dict[int, str] = {}
                 used_model = ""
                 try:
-                    valid_gem, used_model = await gem.translate_chunk(
-                        chunk,
-                        lang,
-                        glossary=merged_glossary,
-                        context=rolling_context if use_story_context else [],
-                        known_names=known_names if use_story_context else None,
-                        bubble_types=bubble_types,
-                        max_context_pairs=max_context_pairs,
-                        image=image,
-                        bubble_boxes=bubble_boxes,
-                        cancel_event=cancel_event,
-                    )
+                    valid_gem, used_model = await gem.translate_chunk(chunk, lang, **gem_kwargs)
                 except GeminiBlockedError:
                     if image is not None:
                         logger.warning(
@@ -1351,20 +1442,14 @@ class DialogueTranslator:
                             chunk_idx + 1,
                             len(chunks),
                         )
+                        retry_kwargs = {
+                            **gem_kwargs,
+                            "image": None,
+                            "bubble_boxes": None,
+                            "use_vision": False,
+                        }
                         try:
-                            valid_gem, used_model = await gem.translate_chunk(
-                                chunk,
-                                lang,
-                                glossary=merged_glossary,
-                                context=rolling_context if use_story_context else [],
-                                known_names=known_names if use_story_context else None,
-                                bubble_types=bubble_types,
-                                max_context_pairs=max_context_pairs,
-                                image=None,
-                                bubble_boxes=None,
-                                use_vision=False,
-                                cancel_event=cancel_event,
-                            )
+                            valid_gem, used_model = await gem.translate_chunk(chunk, lang, **retry_kwargs)
                         except GeminiBlockedError:
                             valid_gem = {}
                     else:
@@ -1378,7 +1463,8 @@ class DialogueTranslator:
                 for bid, _orig_text in chunk:
                     trans = valid_gem.get(bid, "")
                     resolved[bid] = trans
-                    if on_bubble is not None:
+                    if on_bubble is not None and bid not in streamed_ids:
+                        streamed_ids.add(bid)
                         await on_bubble(bid, trans, trans == "")
                 _carry_over(chunk, resolved)
             self.last_provider = last_gem_provider or (provider_tracker[0] if provider_tracker else "gemini")
@@ -1390,6 +1476,8 @@ class DialogueTranslator:
             used_local = False
             last_gem_provider = ""
             shifted_page_to_local = False
+            gem_accepts_honorifics = _accepts_kwarg(gem.translate_chunk, "jp_honorifics")
+            gem_accepts_on_bubble = _accepts_kwarg(gem.translate_chunk, "on_bubble")
 
             async def _run_local_subchunks(sub_bubbles: list[tuple[int, str]], label_prefix: str) -> None:
                 nonlocal used_local
@@ -1415,6 +1503,7 @@ class DialogueTranslator:
                         on_provider=on_provider,
                         provider_tracker=provider_tracker,
                         chunk_label=f"{label_prefix}.{sub_idx + 1}/{len(subchunks)}",
+                        jp_honorifics=resolved_honorifics,
                     )
                     used_local = True
                     resolved.update(local_res)
@@ -1435,19 +1524,33 @@ class DialogueTranslator:
                 if active_models:
                     await self._notify_provider(f"gemini:{active_models[0]}", on_provider, provider_tracker)
 
+                streamed_ids = set()
+
+                async def _hybrid_gem_on_bubble(bid: int, text: str, final: bool) -> None:
+                    if on_bubble is None or (cancel_event is not None and cancel_event.is_set()):
+                        return
+                    if bid in streamed_ids:
+                        return
+                    streamed_ids.add(bid)
+                    await on_bubble(bid, text, final)
+
+                gem_kwargs = {
+                    "glossary": merged_glossary,
+                    "context": rolling_context if use_story_context else [],
+                    "known_names": known_names if use_story_context else None,
+                    "bubble_types": bubble_types,
+                    "max_context_pairs": max_context_pairs,
+                    "image": image,
+                    "bubble_boxes": bubble_boxes,
+                    "cancel_event": cancel_event,
+                }
+                if gem_accepts_honorifics:
+                    gem_kwargs["jp_honorifics"] = resolved_honorifics
+                if on_bubble is not None and gem_accepts_on_bubble:
+                    gem_kwargs["on_bubble"] = _hybrid_gem_on_bubble
+
                 try:
-                    valid_gem, used_model = await gem.translate_chunk(
-                        chunk,
-                        lang,
-                        glossary=merged_glossary,
-                        context=rolling_context if use_story_context else [],
-                        known_names=known_names if use_story_context else None,
-                        bubble_types=bubble_types,
-                        max_context_pairs=max_context_pairs,
-                        image=image,
-                        bubble_boxes=bubble_boxes,
-                        cancel_event=cancel_event,
-                    )
+                    valid_gem, used_model = await gem.translate_chunk(chunk, lang, **gem_kwargs)
                 except GeminiBlockedError as exc:
                     # Explicit/sensitive panel: shift ONLY this chunk to local WITHOUT setting 429 cooldown!
                     logger.warning(
@@ -1494,7 +1597,12 @@ class DialogueTranslator:
                     if bid in valid_gem:
                         resolved[bid] = valid_gem[bid]
                         succeeded_in_chunk.append((bid, orig_text))
-                        if on_bubble is not None and (cancel_event is None or not cancel_event.is_set()):
+                        if (
+                            on_bubble is not None
+                            and bid not in streamed_ids
+                            and (cancel_event is None or not cancel_event.is_set())
+                        ):
+                            streamed_ids.add(bid)
                             await on_bubble(bid, valid_gem[bid], False)
                     else:
                         missing_for_local.append((bid, orig_text))
@@ -1529,3 +1637,180 @@ class DialogueTranslator:
             self._record_memory_page(chapter_id, recorded_pairs, series_id)
 
         return resolved
+
+    async def translate_single_bubble(
+        self,
+        original_text: str,
+        lang: Literal["ja", "ko"],
+        chapter_id: str,
+        *,
+        series_id: str | None = None,
+        glossary: dict[str, str] | None = None,
+        mode: Literal["auto", "gemini", "local", "local_uncensored"] = "auto",
+        jp_honorifics: str | None = None,
+        image: Any = None,
+        bubble_box: Any = None,
+        gpu_guard: Any = None,
+    ) -> tuple[str, str]:
+        """Retranslate a single bubble with strict English validation across auto/gemini/local/local_uncensored modes."""
+        orig = str(original_text or "").strip()
+        if not orig:
+            return "", ""
+
+        merged_glossary = self._get_memory_glossary(chapter_id, series_id)
+        if glossary:
+            for k, v in glossary.items():
+                ks = str(k).strip()
+                vs = str(v).strip()
+                if ks and vs:
+                    merged_glossary[ks] = vs
+
+        resolved_honorifics = self._resolve_jp_honorifics(jp_honorifics)
+        use_story_context = bool(getattr(self.cfg, "use_story_context", True))
+        max_context_pairs = max(0, int(getattr(self.cfg, "max_context_pairs", 6)))
+
+        rolling_context: list[tuple[str, str]] = []
+        known_names: list[str] = []
+        if use_story_context:
+            prior_pairs = self._get_memory_pairs(chapter_id, series_id)
+            if prior_pairs:
+                known_names = extract_character_names(prior_pairs)
+                if max_context_pairs > 0:
+                    rolling_context = list(prior_pairs[-max_context_pairs:])
+
+        req_mode = str(mode or "auto").strip().lower()
+        if req_mode not in ("auto", "gemini", "local", "local_uncensored"):
+            req_mode = "auto"
+
+        async def _run_local(*, force_uncensored: bool) -> tuple[str, str]:
+            local_provider = await self._ensure_local_model(lang, uncensored=force_uncensored)
+            if gpu_guard is not None:
+                await gpu_guard.wait_if_hot()
+
+            candidate, refused = await self._translate_single_bubble_english_checked(
+                0,
+                orig,
+                lang,
+                merged_glossary,
+                context=rolling_context if use_story_context else None,
+                known_names=known_names if use_story_context else None,
+                max_context_pairs=max_context_pairs,
+                jp_honorifics=resolved_honorifics,
+            )
+            if (
+                candidate is None
+                and refused
+                and not force_uncensored
+                and lang == "ja"
+                and self.llama_mgr is not None
+                and not local_provider.endswith(":ja_uncensored")
+            ):
+                logger.warning(
+                    "Local ja model refused single-bubble retranslate; escalating to ja_uncensored"
+                )
+                local_provider = await self._ensure_local_model("ja", uncensored=True)
+                candidate, _ = await self._translate_single_bubble_english_checked(
+                    0,
+                    orig,
+                    lang,
+                    merged_glossary,
+                    context=rolling_context if use_story_context else None,
+                    known_names=known_names if use_story_context else None,
+                    max_context_pairs=max_context_pairs,
+                    jp_honorifics=resolved_honorifics,
+                )
+
+            translated = candidate if (candidate is not None and is_valid_english_translation(orig, candidate)) else ""
+            self.last_provider = local_provider
+            if translated:
+                self._record_memory_page(chapter_id, [(orig, translated)], series_id)
+            return translated, local_provider
+
+        async def _run_gemini(gem: GeminiVisionTranslator, *, allow_text_retry: bool) -> tuple[str | None, str]:
+            gem_kwargs: dict[str, Any] = {
+                "glossary": merged_glossary,
+                "context": rolling_context if use_story_context else [],
+                "known_names": known_names if use_story_context else None,
+                "max_context_pairs": max_context_pairs,
+                "image": image,
+                "bubble_boxes": {0: bubble_box} if bubble_box is not None else None,
+            }
+            if _accepts_kwarg(gem.translate_chunk, "jp_honorifics"):
+                gem_kwargs["jp_honorifics"] = resolved_honorifics
+
+            valid_gem: dict[int, str] = {}
+            used_model = ""
+            try:
+                valid_gem, used_model = await gem.translate_chunk([(0, orig)], lang, **gem_kwargs)
+            except GeminiBlockedError:
+                if allow_text_retry and image is not None:
+                    retry_kwargs = {
+                        **gem_kwargs,
+                        "image": None,
+                        "bubble_boxes": None,
+                        "use_vision": False,
+                    }
+                    valid_gem, used_model = await gem.translate_chunk([(0, orig)], lang, **retry_kwargs)
+                else:
+                    raise
+
+            raw_trans = valid_gem.get(0, "")
+            sanitized, ok = _sanitize_translation_candidate(orig, raw_trans)
+            provider = f"gemini:{used_model}" if used_model else "gemini"
+            if ok:
+                self.last_provider = provider
+                self._record_memory_page(chapter_id, [(orig, sanitized)], series_id)
+                return sanitized, provider
+            return None, provider
+
+        if req_mode == "local":
+            return await _run_local(force_uncensored=False)
+
+        if req_mode == "local_uncensored":
+            return await _run_local(force_uncensored=True)
+
+        if req_mode == "gemini":
+            _, gem = self._resolve_effective_mode("gemini")
+            if gem is None or not gem.is_configured():
+                raise GeminiUnavailableError("Gemini API key is not configured for gemini mode")
+            try:
+                translated, provider = await _run_gemini(gem, allow_text_retry=True)
+            except GeminiBlockedError:
+                self.last_provider = "gemini"
+                return "", "gemini"
+            if translated is not None:
+                return translated, provider
+            self.last_provider = provider
+            return "", provider
+
+        # req_mode == "auto": follow configured effective mode (hybrid -> Gemini with local fallback, or local/gemini)
+        eff_mode, gem = self._resolve_effective_mode(None)
+        if eff_mode == "local" or gem is None or not gem.is_configured():
+            return await _run_local(force_uncensored=False)
+
+        if eff_mode == "gemini":
+            try:
+                translated, provider = await _run_gemini(gem, allow_text_retry=True)
+            except GeminiBlockedError:
+                self.last_provider = "gemini"
+                return "", "gemini"
+            if translated is not None:
+                return translated, provider
+            self.last_provider = provider
+            return "", provider
+
+        # Hybrid auto mode: try Gemini first, seamlessly shift to local on block/rate-limit/unavailable/invalid
+        try:
+            translated, provider = await _run_gemini(gem, allow_text_retry=False)
+            if translated is not None:
+                return translated, provider
+        except GeminiBlockedError as exc:
+            logger.warning("Gemini blocked single-bubble retranslate (%s); shifting to local %s", exc, lang)
+        except GeminiRateLimitError as exc:
+            cooldown_s = float(getattr(self.cfg, "gemini_cooldown_s", 60.0))
+            self._gemini_cooldown_until = time.monotonic() + max(0.0, cooldown_s)
+            logger.warning("Gemini rate-limited on single-bubble retranslate (%s); shifting to local %s", exc, lang)
+        except GeminiUnavailableError as exc:
+            logger.warning("Gemini unavailable on single-bubble retranslate (%s); shifting to local %s", exc, lang)
+
+        return await _run_local(force_uncensored=False)

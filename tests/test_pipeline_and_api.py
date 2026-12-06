@@ -1177,3 +1177,230 @@ async def test_load_production_models_uses_to_thread_and_wires_progress_cb(
     assert "load" in to_thread_targets
     assert "load_ja" in to_thread_targets
     await app.state.pipeline.stop()
+
+
+@pytest.mark.asyncio
+async def test_load_production_models_overlaps_launch_process_before_wait_until_healthy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import server.app as app_mod
+    import server.ocr.engine as ocr_mod
+    import server.translator.translator as tr_mod
+    import server.vision.detector as det_mod
+
+    events: list[str] = []
+    monkeypatch.setattr(app_mod, "_detect_torch_device", lambda: "cpu")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    class OverlappedLlamaMgr:
+        base_url = "http://127.0.0.1:8766"
+
+        def __init__(self, cfg, gpu_guard=None):
+            self._process = None
+            self.healthy = False
+            self.gpu_guard = gpu_guard
+            self.seen_headroom_during_launch = None
+
+        def launch_process(self):
+            events.append("launch_process")
+            self.seen_headroom_during_launch = (
+                self.gpu_guard.llama_headroom_mb if self.gpu_guard is not None else None
+            )
+            return False
+
+        def wait_until_healthy(self, timeout_s=90.0):
+            events.append("wait_until_healthy")
+            self.healthy = True
+
+        def stop(self):
+            pass
+
+        def is_healthy(self):
+            return self.healthy
+
+        def available_local_models(self):
+            return {"ja": True}
+
+    class FakeDetector:
+        def __init__(self, **kwargs):
+            pass
+
+        def load(self, progress_cb=None):
+            events.append("detector.load")
+
+    class FakeOcr:
+        def __init__(self, **kwargs):
+            pass
+
+        def load_ja(self, progress_cb=None):
+            events.append("ocr.load_ja")
+
+    class FakeTranslator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr("server.translator.llama_manager.LlamaServerManager", OverlappedLlamaMgr)
+    monkeypatch.setattr(det_mod, "BubbleDetector", FakeDetector)
+    monkeypatch.setattr(ocr_mod, "OcrEngine", FakeOcr)
+    monkeypatch.setattr(tr_mod, "DialogueTranslator", FakeTranslator)
+
+    cfg = AppConfig(project_root=tmp_path, cache_dir=tmp_path / "cache", translation_mode="local")
+    app = create_app(
+        cfg=cfg,
+        cache=TranslationCache(tmp_path / "cache" / "t.db"),
+        memory=ChapterMemoryStore(),
+        auto_load_models=False,
+    )
+    await app_mod._load_production_models(app)
+
+    assert app.state.ready is True
+    assert events == ["launch_process", "detector.load", "ocr.load_ja", "wait_until_healthy"]
+    assert app.state.llama_manager.seen_headroom_during_launch >= cfg.gpu_min_free_vram_mb + 800
+    assert app.state.gpu_guard.llama_headroom_mb == cfg.gpu_llama_headroom_mb
+    await app.state.pipeline.stop()
+
+
+def test_api_settings_health_honorifics_and_translate_bubble(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text('{"port": 8765}\n', encoding="utf-8")
+    cfg = AppConfig(project_root=tmp_path, cache_dir=tmp_path / "cache")
+
+    # 1. Verify create_app() creates persistent memory.db in cache_dir by default
+    unready_app = create_app(cfg=cfg, pipeline=None, auto_load_models=False)
+    assert unready_app.state.memory.db_path == (tmp_path / "cache" / "memory.db")
+    with TestClient(unready_app) as client:
+        r_503 = client.post("/translate/bubble", json={"original": "藍星……？"})
+        assert r_503.status_code == 503
+        assert "x-mlt-loading-stage" in r_503.headers
+        assert "x-mlt-loading-progress" in r_503.headers
+
+    # 2. Full ready app with single-bubble retranslator spy
+    memory = ChapterMemoryStore()
+    cache = TranslationCache(tmp_path / "translations.db", max_entries=50)
+    seen_bubble_calls: list[dict[str, object]] = []
+    seen_page_honorifics: list[str | None] = []
+
+    class _BubbleAwareTranslator:
+        async def translate_page(
+            self,
+            bubbles,
+            lang,
+            chapter_id,
+            extra_glossary=None,
+            jp_honorifics=None,
+        ):
+            seen_page_honorifics.append(jp_honorifics)
+            suffix = "-kun" if (jp_honorifics or "keep") == "keep" else ""
+            return {bid: f"Masaki{suffix}!" for bid, _ in bubbles}
+
+        async def translate_single_bubble(
+            self,
+            original_text,
+            lang,
+            chapter_id,
+            *,
+            series_id=None,
+            glossary=None,
+            mode="auto",
+            jp_honorifics=None,
+            image=None,
+            bubble_box=None,
+            gpu_guard=None,
+        ):
+            seen_bubble_calls.append(
+                {
+                    "original_text": original_text,
+                    "lang": lang,
+                    "chapter_id": chapter_id,
+                    "series_id": series_id,
+                    "glossary": glossary,
+                    "mode": mode,
+                    "jp_honorifics": jp_honorifics,
+                    "image_size": image.size if image is not None else None,
+                    "bubble_box": bubble_box,
+                }
+            )
+            return ("Ranshin-sama!", f"mock:{mode}")
+
+    pipeline = TranslationPipeline(
+        detector=_FakeDetector(),
+        ocr=_FakeOcr(texts=["まさき……！"]),
+        translator=_BubbleAwareTranslator(),
+        memory=memory,
+        cache=cache,
+        max_image_bytes=500_000,
+        cfg=cfg,
+    )
+    app = create_app(cfg=cfg, pipeline=pipeline, cache=cache, memory=memory, auto_load_models=False)
+    img_bytes = _make_sample_png_bytes(width=600, height=800)
+    b64_data_url = "data:image/png;base64," + base64.b64encode(img_bytes).decode("ascii")
+
+    with TestClient(app) as client:
+        # /health includes jp_honorifics and idle_unload_minutes defaults
+        h0 = client.get("/health").json()
+        assert h0["jp_honorifics"] == "keep"
+        assert h0["idle_unload_minutes"] == 12
+
+        # /settings validates and updates jp_honorifics & idle_unload_minutes
+        assert client.post("/settings", json={"jp_honorifics": "invalid"}).status_code == 422
+        assert client.post("/settings", json={"idle_unload_minutes": -1}).status_code == 422
+        assert client.post("/settings", json={"idle_unload_minutes": 121}).status_code == 422
+
+        r_set = client.post(
+            "/settings",
+            json={"jp_honorifics": "adapt", "idle_unload_minutes": 0},
+        )
+        assert r_set.status_code == 200
+        assert r_set.json()["jp_honorifics"] == "adapt"
+        assert r_set.json()["idle_unload_minutes"] == 0
+
+        h1 = client.get("/health").json()
+        assert h1["jp_honorifics"] == "adapt"
+        assert h1["idle_unload_minutes"] == 0
+
+        # /translate honors jp_honorifics and isolates cache keys
+        r_keep = client.post(
+            "/translate",
+            json={"image_base64": b64_data_url, "lang": "ja", "jp_honorifics": "keep"},
+        )
+        assert r_keep.status_code == 200
+        assert r_keep.json()["bubbles"][0]["translated"] == "Masaki-kun!"
+
+        r_adapt = client.post(
+            "/translate",
+            json={"image_base64": b64_data_url, "lang": "ja", "jp_honorifics": "adapt"},
+        )
+        assert r_adapt.status_code == 200
+        assert r_adapt.json()["cached"] is False
+        assert r_adapt.json()["bubbles"][0]["translated"] == "Masaki!"
+        assert seen_page_honorifics == ["keep", "adapt"]
+
+        # /translate/bubble validation (400 empty, 422 invalid) and cropped +60px context
+        assert client.post("/translate/bubble", json={"original": "   "}).status_code == 400
+        assert client.post("/translate/bubble", json={"original": "ok", "mode": "bad"}).status_code == 422
+
+        r_bub = client.post(
+            "/translate/bubble",
+            json={
+                "original": "藍星……！",
+                "lang": "ja",
+                "chapter_id": "ch1",
+                "series_id": "ser1",
+                "glossary": {"藍星": "Ranshin"},
+                "mode": "local_uncensored",
+                "jp_honorifics": "keep",
+                "image_base64": b64_data_url,
+                "bbox": {"x1": 200, "y1": 300, "x2": 300, "y2": 400},
+            },
+        )
+        assert r_bub.status_code == 200
+        assert r_bub.json() == {"translated": "Ranshin-sama!", "provider": "mock:local_uncensored"}
+        assert len(seen_bubble_calls) == 1
+        call = seen_bubble_calls[0]
+        # Cropped with +60px margin around (200..300, 300..400) -> 220x220, relative bbox at (60..160, 60..160)
+        assert call["image_size"] == (220, 220)
+        assert call["bubble_box"] == Box(x1=60, y1=60, x2=160, y2=160)
+        assert call["jp_honorifics"] == "keep"
+        assert call["mode"] == "local_uncensored"
+        assert call["series_id"] == "ser1"

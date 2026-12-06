@@ -68,6 +68,16 @@ html.mlt-peek-original .mlt-overlay {
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.48);
 }
 
+.mlt-bubble-narrow {
+  overflow-wrap: break-word;
+  hyphens: auto;
+}
+
+.mlt-bubble-narrow .mlt-bubble-text {
+  overflow-wrap: break-word;
+  hyphens: auto;
+}
+
 .mlt-mask-floating {
   display: none;
 }
@@ -157,7 +167,7 @@ html.mlt-peek-original .mlt-overlay {
   text-align: left;
   white-space: normal;
   z-index: 2147483647;
-  pointer-events: none;
+  pointer-events: auto;
   box-sizing: border-box;
 }
 
@@ -172,6 +182,43 @@ html.mlt-peek-original .mlt-overlay {
   font-size: 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.12);
   padding-top: 4px;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+.mlt-tooltip-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.mlt-tooltip-btn {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(30, 41, 59, 0.92);
+  color: #e2e8f0;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.mlt-tooltip-btn:hover:not(:disabled) {
+  background: rgba(79, 70, 229, 0.85);
+  border-color: rgba(129, 140, 248, 0.75);
+  color: #ffffff;
+}
+
+.mlt-tooltip-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 html.mlt-peek-original .mlt-tooltip-portal {

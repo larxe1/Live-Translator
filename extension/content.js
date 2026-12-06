@@ -2,14 +2,20 @@
   "use strict";
 
   const MAX_LOOKAHEAD = 1;
+  const MAX_LOOKAHEAD_MANGA = 2;
   const DEFAULT_PRELOAD_WHOLE_CHAPTER = false;
   const DEFAULT_INCLUDE_FLOATING = false;
+  const DEFAULT_JP_HONORIFICS = "keep";
   const MAX_PAGE_CACHE = 50;
   const VALID_TRANSLATION_MODES = new Set(["hybrid", "local", "gemini"]);
 
   function normalizeTranslationMode(val) {
     const mode = String(val || "").trim().toLowerCase();
     return VALID_TRANSLATION_MODES.has(mode) ? mode : "";
+  }
+
+  function normalizeJpHonorifics(val) {
+    return String(val || "").trim().toLowerCase() === "adapt" ? "adapt" : "keep";
   }
 
   const STAGE_DEFAULT_PROGRESS = {
@@ -172,6 +178,28 @@
     return { immediate, lookahead };
   }
 
+  /**
+   * Uses 2-page lookahead for standard manga pages (height/width < 1.8)
+   * and 1-page lookahead for tall webtoon strips (height/width >= 1.8).
+   */
+  function computeAdaptiveLookahead(candidates, visibleSet) {
+    if (!visibleSet || visibleSet.size === 0) return MAX_LOOKAHEAD;
+    let hasMeasuredVisible = false;
+    for (const el of visibleSet) {
+      if (Array.isArray(candidates) && candidates.length > 0 && !candidates.includes(el)) {
+        continue;
+      }
+      const { width, height } = getElementDimensions(el);
+      if (width > 0 && height > 0) {
+        hasMeasuredVisible = true;
+        if (height / width >= 1.8) {
+          return MAX_LOOKAHEAD;
+        }
+      }
+    }
+    return hasMeasuredVisible ? MAX_LOOKAHEAD_MANGA : MAX_LOOKAHEAD;
+  }
+
   function isContextInvalidatedError(err) {
     if (typeof chrome !== "undefined" && !chrome?.runtime?.id) {
       return true;
@@ -332,6 +360,7 @@
     let langMode = "auto";
     let translationMode = "";
     let includeFloating = DEFAULT_INCLUDE_FLOATING;
+    let jpHonorifics = DEFAULT_JP_HONORIFICS;
     let glossariesBySeries = null;
     let flatGlossary = {};
     let glossary = {};
@@ -500,7 +529,7 @@
       if (!srcKey || srcKey.startsWith("data:") || srcKey.startsWith("canvas:")) {
         return null;
       }
-      return `${srcKey}::${langMode}::${translationMode || "default"}::${includeFloating ? "f1" : "f0"}::${stableGlossaryKey(glossary)}`;
+      return `${srcKey}::${langMode}::${translationMode || "default"}::${includeFloating ? "f1" : "f0"}::${jpHonorifics}::${stableGlossaryKey(glossary)}`;
     }
 
     function setCachedResponse(cacheKey, response) {
@@ -1273,6 +1302,107 @@
       }
     }
 
+    function createRetranslateHandler(el, getSession, getResponseLang) {
+      return async ({ bubble, mode = "auto" }) => {
+        if (contextInvalidated || typeof sendMessage !== "function") {
+          throw new Error("Extension unavailable");
+        }
+        const original = String(bubble?.original || "").trim();
+        if (!original) {
+          throw new Error("No original text available");
+        }
+        const srcKey = getElementSourceKey(el);
+        const tag = String(el.tagName || "").toUpperCase();
+        let imageUrl = "";
+        let imageBase64 = "";
+        if (tag === "CANVAS") {
+          try {
+            imageBase64 = el.toDataURL("image/png").split(",")[1] || "";
+          } catch (_err) {
+            imageBase64 = "";
+          }
+        } else if (srcKey.startsWith("data:")) {
+          imageBase64 = srcKey.split(",")[1] || "";
+        } else if (srcKey.startsWith("blob:")) {
+          try {
+            imageBase64 = await blobUrlToBase64(srcKey, deps.fetch || win.fetch);
+          } catch (_err) {
+            imageBase64 = "";
+          }
+        } else {
+          imageUrl = srcKey;
+        }
+
+        const currentDone = completedByEl.get(el);
+        const detectedLang =
+          (typeof getResponseLang === "function" ? getResponseLang() : "") ||
+          currentDone?.response?.lang ||
+          "";
+        const resolvedLang =
+          langMode === "ja" || langMode === "ko"
+            ? langMode
+            : detectedLang === "ja" || detectedLang === "ko"
+              ? detectedLang
+              : /[\uac00-\ud7af]/.test(original)
+                ? "ko"
+                : "ja";
+
+        let res;
+        try {
+          res = await sendMessage({
+            type: "RETRANSLATE_BUBBLE",
+            original,
+            lang: resolvedLang,
+            chapterId,
+            seriesId,
+            glossary,
+            mode: mode || "auto",
+            jpHonorifics,
+            imageUrl,
+            imageBase64,
+            referer: win.location?.href || "",
+            bbox: bubble?.bbox ?? bubble?.safe_box ?? null,
+          });
+        } catch (err) {
+          if (isContextInvalidatedError(err)) {
+            handleContextInvalidated();
+          }
+          throw err;
+        }
+
+        if (!res || !res.ok || !res.data) {
+          throw new Error(res?.error || "Retranslate failed");
+        }
+
+        const nextTranslated = String(res.data.translated || "").trim();
+        const provider = String(res.data.provider || "");
+        if (!nextTranslated) {
+          throw new Error("Empty retranslation");
+        }
+
+        const updatedBubble = { ...bubble, translated: nextTranslated };
+        const activeSession = typeof getSession === "function" ? getSession() : null;
+        if (activeSession && typeof activeSession.addBubble === "function") {
+          activeSession.addBubble(updatedBubble);
+        }
+
+        const latestDone = completedByEl.get(el);
+        if (latestDone?.response && Array.isArray(latestDone.response.bubbles)) {
+          const updatedBubbles = latestDone.response.bubbles.map((b) =>
+            b && b.id === bubble.id ? { ...b, translated: nextTranslated } : b
+          );
+          const updatedResponse = { ...latestDone.response, bubbles: updatedBubbles };
+          completedByEl.set(el, { ...latestDone, response: updatedResponse });
+          const ck = getCacheKey(srcKey);
+          if (ck) {
+            setCachedResponse(ck, updatedResponse);
+          }
+        }
+
+        return { translated: nextTranslated, provider };
+      };
+    }
+
     async function translateElement(el, priority = 0, force = false) {
       if (!enabled && !force) return null;
       if (!el) return null;
@@ -1297,7 +1427,16 @@
       if (cacheKey && pageCache.has(cacheKey)) {
         const cachedResp = pageCache.get(cacheKey);
         completedByEl.set(el, { gen, srcKey, response: cachedResp });
-        overlayApi?.renderOverlay(el, cachedResp, { document: doc, window: win });
+        let cachedHandle = null;
+        cachedHandle = overlayApi?.renderOverlay(el, cachedResp, {
+          document: doc,
+          window: win,
+          onRetranslateBubble: createRetranslateHandler(
+            el,
+            () => cachedHandle,
+            () => cachedResp?.lang
+          ),
+        });
         return cachedResp;
       }
 
@@ -1510,7 +1649,15 @@
               );
               refreshStatusIndicator();
               if (typeof overlayApi?.createOverlaySession === "function") {
-                session = overlayApi.createOverlaySession(el, evt, { document: doc, window: win });
+                session = overlayApi.createOverlaySession(el, evt, {
+                  document: doc,
+                  window: win,
+                  onRetranslateBubble: createRetranslateHandler(
+                    el,
+                    () => session,
+                    () => meta?.lang
+                  ),
+                });
                 entry.session = session;
               }
               return;
@@ -1538,7 +1685,16 @@
               if (session) {
                 session.finish?.();
               } else if (finalResp) {
-                overlayApi?.renderOverlay(el, finalResp, { document: doc, window: win });
+                let doneHandle = null;
+                doneHandle = overlayApi?.renderOverlay(el, finalResp, {
+                  document: doc,
+                  window: win,
+                  onRetranslateBubble: createRetranslateHandler(
+                    el,
+                    () => doneHandle,
+                    () => finalResp?.lang
+                  ),
+                });
               }
               if (finalResp) {
                 finishSuccess(finalResp);
@@ -1596,6 +1752,7 @@
               chapterId,
               seriesId,
               includeFloating,
+              jpHonorifics,
               priority,
               glossary,
               requestId: attemptReqId,
@@ -1663,6 +1820,7 @@
             chapterId,
             seriesId,
             includeFloating,
+            jpHonorifics,
             priority,
             glossary,
             requestId: entry.requestId,
@@ -1702,7 +1860,16 @@
 
           const data = result.data;
           finishSuccess(data);
-          overlayApi?.renderOverlay(el, data, { document: doc, window: win });
+          let fallbackHandle = null;
+          fallbackHandle = overlayApi?.renderOverlay(el, data, {
+            document: doc,
+            window: win,
+            onRetranslateBubble: createRetranslateHandler(
+              el,
+              () => fallbackHandle,
+              () => data?.lang
+            ),
+          });
           return data;
         }
         return null;
@@ -1790,10 +1957,11 @@
 
       sortCandidatesInDomOrder();
 
+      const adaptiveLookahead = computeAdaptiveLookahead(candidates, visibleSet);
       const { immediate, lookahead } = computeLookaheadTargets(
         candidates,
         visibleSet,
-        MAX_LOOKAHEAD
+        adaptiveLookahead
       );
       const activeTargets = new Set([...immediate, ...lookahead]);
 
@@ -1991,11 +2159,13 @@
         "glossary",
         "glossariesBySeries",
         "includeFloating",
+        "jpHonorifics",
         "preloadWholeChapter",
       ]);
       langMode = data?.langMode || "auto";
       translationMode = normalizeTranslationMode(data?.translationMode);
       includeFloating = data?.includeFloating === true;
+      jpHonorifics = normalizeJpHonorifics(data?.jpHonorifics);
       if (!hasExplicitPreloadDep) {
         preloadWholeChapter = data?.preloadWholeChapter === true;
       }
@@ -2028,6 +2198,13 @@
         const nextFloating = changes.includeFloating.newValue === true;
         if (nextFloating !== includeFloating) {
           includeFloating = nextFloating;
+          shouldRetranslate = true;
+        }
+      }
+      if (changes.jpHonorifics) {
+        const nextHonorifics = normalizeJpHonorifics(changes.jpHonorifics.newValue);
+        if (nextHonorifics !== jpHonorifics) {
+          jpHonorifics = nextHonorifics;
           shouldRetranslate = true;
         }
       }
@@ -2318,14 +2495,17 @@
 
   const exportsApi = {
     MAX_LOOKAHEAD,
+    MAX_LOOKAHEAD_MANGA,
     DEFAULT_PRELOAD_WHOLE_CHAPTER,
     DEFAULT_INCLUDE_FLOATING,
+    DEFAULT_JP_HONORIFICS,
     MAX_PAGE_CACHE,
     isDomainEnabled,
     deriveSeriesId,
     isCandidateMangaElement,
     getElementSourceKey,
     computeLookaheadTargets,
+    computeAdaptiveLookahead,
     isContextInvalidatedError,
     formatTranslateProviderLabel,
     formatStartingStatus,

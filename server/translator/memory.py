@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from difflib import SequenceMatcher
+import json
+import logging
+from pathlib import Path
 import re
+import sqlite3
 import threading
 import unicodedata
 from collections import deque
+
+logger = logging.getLogger(__name__)
 
 _CJK_SCRIPT_RE = re.compile(
     r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
@@ -566,10 +573,11 @@ def _clean_pairs(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
 class ChapterMemoryStore:
     """Thread-safe rolling multi-page dialogue history and pinned glossary per chapter/series."""
 
-    def __init__(self, max_recent: int = 36) -> None:
+    def __init__(self, max_recent: int = 36, db_path: Path | None = None) -> None:
         if max_recent < 0:
             raise ValueError("max_recent must be non-negative")
         self.max_recent = max_recent
+        self.db_path: Path | None = Path(db_path) if db_path is not None else None
         self._lock = threading.RLock()
         self._contexts: dict[str, deque[tuple[str, str]]] = {}
         self._pages: dict[str, deque[list[tuple[str, str]]]] = {}
@@ -577,6 +585,151 @@ class ChapterMemoryStore:
         self._series_pages: dict[str, deque[tuple[str, list[tuple[str, str]]]]] = {}
         self._glossaries: dict[str, dict[str, str]] = {}
         self._series_glossaries: dict[str, dict[str, str]] = {}
+        if self.db_path is not None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_db()
+            self._load_from_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self.db_path is not None
+        return sqlite3.connect(self.db_path, timeout=30.0)
+
+    def _init_db(self) -> None:
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS glossaries (
+                    scope TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    entries_json TEXT NOT NULL,
+                    PRIMARY KEY (scope, scope_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS context_pages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    chapter_id TEXT NOT NULL,
+                    pairs_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_context_pages_scope
+                ON context_pages (scope, scope_id, id)
+                """
+            )
+            conn.commit()
+
+    def _load_from_db(self) -> None:
+        with self._lock, closing(self._connect()) as conn:
+            g_rows = conn.execute(
+                "SELECT scope, scope_id, entries_json FROM glossaries"
+            ).fetchall()
+            for scope, scope_id, entries_json in g_rows:
+                try:
+                    raw = json.loads(entries_json)
+                except Exception:
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                cleaned = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in raw.items()
+                    if str(k).strip() and str(v).strip()
+                }
+                if scope == "chapter":
+                    self._glossaries[str(scope_id)] = cleaned
+                elif scope == "series":
+                    self._series_glossaries[str(scope_id)] = cleaned
+
+            p_rows = conn.execute(
+                "SELECT id, scope, scope_id, chapter_id, pairs_json FROM context_pages ORDER BY id ASC"
+            ).fetchall()
+            dirty_updates: list[tuple[int, str | None]] = []
+            for row_id, scope, scope_id, ch_id, pairs_json in p_rows:
+                try:
+                    raw_pairs = json.loads(pairs_json)
+                except Exception:
+                    dirty_updates.append((int(row_id), None))
+                    continue
+                if not isinstance(raw_pairs, list):
+                    dirty_updates.append((int(row_id), None))
+                    continue
+
+                cleaned_pairs: list[tuple[str, str]] = []
+                saw_dirty = False
+                for item in raw_pairs:
+                    if isinstance(item, (list, tuple)) and len(item) == 2:
+                        o = str(item[0]).strip()
+                        t = str(item[1]).strip()
+                        if _is_clean_pair(o, t):
+                            cleaned_pairs.append((o, t))
+                        else:
+                            saw_dirty = True
+                    else:
+                        saw_dirty = True
+
+                if saw_dirty:
+                    dirty_updates.append(
+                        (
+                            int(row_id),
+                            json.dumps(cleaned_pairs, ensure_ascii=False)
+                            if cleaned_pairs
+                            else None,
+                        )
+                    )
+
+                if not cleaned_pairs or self.max_recent == 0:
+                    continue
+
+                sid_or_cid = str(scope_id)
+                if scope == "chapter":
+                    buf = self._contexts.get(sid_or_cid)
+                    if buf is None:
+                        buf = deque(maxlen=self.max_recent)
+                        self._contexts[sid_or_cid] = buf
+                    buf.extend(cleaned_pairs)
+
+                    pages = self._pages.get(sid_or_cid)
+                    if pages is None:
+                        pages = deque()
+                        self._pages[sid_or_cid] = pages
+                    pages.append(list(cleaned_pairs[-self.max_recent :]))
+                    self._prune_chapter_pages(pages)
+                elif scope == "series":
+                    s_buf = self._series_contexts.get(sid_or_cid)
+                    if s_buf is None:
+                        s_buf = deque(maxlen=self.max_recent)
+                        self._series_contexts[sid_or_cid] = s_buf
+                    s_buf.extend(cleaned_pairs)
+
+                    s_pages = self._series_pages.get(sid_or_cid)
+                    if s_pages is None:
+                        s_pages = deque()
+                        self._series_pages[sid_or_cid] = s_pages
+                    s_pages.append((str(ch_id), list(cleaned_pairs[-self.max_recent :])))
+                    self._prune_series_pages(s_pages)
+
+            if dirty_updates:
+                for row_id, new_json in dirty_updates:
+                    if new_json is None:
+                        conn.execute("DELETE FROM context_pages WHERE id = ?", (row_id,))
+                    else:
+                        conn.execute(
+                            "UPDATE context_pages SET pairs_json = ? WHERE id = ?",
+                            (new_json, row_id),
+                        )
+                conn.commit()
+                logger.warning(
+                    "Sanitized %d non-English/dirty context row(s) from memory DB",
+                    len(dirty_updates),
+                )
 
     def _prune_chapter_pages(self, pages: deque[list[tuple[str, str]]]) -> None:
         total = sum(len(p) for p in pages)
@@ -732,6 +885,27 @@ class ChapterMemoryStore:
             sid = _normalize_series_id(series_id)
             if sid is not None:
                 self._series_glossaries[sid] = dict(cleaned)
+            if self.db_path is not None:
+                payload = json.dumps(cleaned, ensure_ascii=False)
+                with closing(self._connect()) as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO glossaries (scope, scope_id, entries_json)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(scope, scope_id) DO UPDATE SET entries_json = excluded.entries_json
+                        """,
+                        ("chapter", chapter_id, payload),
+                    )
+                    if sid is not None:
+                        conn.execute(
+                            """
+                            INSERT INTO glossaries (scope, scope_id, entries_json)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(scope, scope_id) DO UPDATE SET entries_json = excluded.entries_json
+                            """,
+                            ("series", sid, payload),
+                        )
+                    conn.commit()
 
     def record_page(
         self,
@@ -760,6 +934,7 @@ class ChapterMemoryStore:
             self._prune_chapter_pages(pages)
 
             sid = _normalize_series_id(series_id)
+            s_pages: deque[tuple[str, list[tuple[str, str]]]] | None = None
             if sid is not None:
                 s_buf = self._series_contexts.get(sid)
                 if s_buf is None:
@@ -774,6 +949,33 @@ class ChapterMemoryStore:
                 s_pages.append((chapter_id, list(cleaned[-self.max_recent :])))
                 self._prune_series_pages(s_pages)
 
+            if self.db_path is not None:
+                with closing(self._connect()) as conn:
+                    conn.execute(
+                        "DELETE FROM context_pages WHERE scope = 'chapter' AND scope_id = ?",
+                        (chapter_id,),
+                    )
+                    conn.executemany(
+                        "INSERT INTO context_pages (scope, scope_id, chapter_id, pairs_json) VALUES (?, ?, ?, ?)",
+                        [
+                            ("chapter", chapter_id, chapter_id, json.dumps(p, ensure_ascii=False))
+                            for p in pages
+                        ],
+                    )
+                    if sid is not None and s_pages is not None:
+                        conn.execute(
+                            "DELETE FROM context_pages WHERE scope = 'series' AND scope_id = ?",
+                            (sid,),
+                        )
+                        conn.executemany(
+                            "INSERT INTO context_pages (scope, scope_id, chapter_id, pairs_json) VALUES (?, ?, ?, ?)",
+                            [
+                                ("series", sid, rec_ch, json.dumps(p, ensure_ascii=False))
+                                for rec_ch, p in s_pages
+                            ],
+                        )
+                    conn.commit()
+
     def clear(
         self,
         chapter_id: str,
@@ -787,3 +989,15 @@ class ChapterMemoryStore:
             if sid is not None:
                 self._series_contexts.pop(sid, None)
                 self._series_pages.pop(sid, None)
+            if self.db_path is not None:
+                with closing(self._connect()) as conn:
+                    conn.execute(
+                        "DELETE FROM context_pages WHERE scope = 'chapter' AND scope_id = ?",
+                        (chapter_id,),
+                    )
+                    if sid is not None:
+                        conn.execute(
+                            "DELETE FROM context_pages WHERE scope = 'series' AND scope_id = ?",
+                            (sid,),
+                        )
+                    conn.commit()

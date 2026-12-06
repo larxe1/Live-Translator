@@ -350,3 +350,157 @@ def test_load_ja_emits_progress_callbacks_and_restores_offline_module_flags(monk
     assert os.environ.get("TRANSFORMERS_OFFLINE") is None
     assert hf_const.HF_HUB_OFFLINE is False
     assert tf_hub._is_offline_mode is False
+
+
+def test_fast_manga_ocr_read_batch_sorts_by_area_minibatches_and_preserves_order():
+    from server.ocr.engine import _FastMangaOcr
+
+    recorded_batches: list[list[int]] = []
+
+    class FakePixelTensor:
+        def __init__(self, areas: list[int]) -> None:
+            self.areas = areas
+            self.moved_to: list[tuple[str, str | None]] = []
+
+        def to(self, device=None, dtype=None):
+            self.moved_to.append((str(device), str(dtype) if dtype is not None else None))
+            return self
+
+    class FakeProcessor:
+        def __call__(self, imgs, return_tensors="pt"):
+            areas = [img.width * img.height for img in imgs]
+            recorded_batches.append(areas)
+            return SimpleNamespace(pixel_values=FakePixelTensor(areas))
+
+    class FakeModel:
+        device = "cpu"
+
+        def generate(self, pixel_values, max_length=300):
+            assert max_length == 300
+            return list(pixel_values.areas)
+
+    class FakeTokenizer:
+        def batch_decode(self, generated_ids, skip_special_tokens=True):
+            assert skip_special_tokens is True
+            return [f" テスト {area} … " for area in generated_ids]
+
+    fast_ocr = _FastMangaOcr(
+        use_cuda=False,
+        use_fp16=False,
+        processor=FakeProcessor(),
+        tokenizer=FakeTokenizer(),
+        model=FakeModel(),
+    )
+
+    # Unsorted crop areas: [900, 100, 2500, 400, 1600]
+    crops = [
+        Image.new("RGB", (30, 30), (255, 255, 255)),  # area 900
+        Image.new("RGB", (10, 10), (255, 255, 255)),  # area 100
+        Image.new("RGB", (50, 50), (255, 255, 255)),  # area 2500
+        Image.new("RGB", (20, 20), (255, 255, 255)),  # area 400
+        Image.new("RGB", (40, 40), (255, 255, 255)),  # area 1600
+    ]
+
+    results = fast_ocr.read_batch(crops, batch_size=2)
+    # Mini-batches must be sorted by ascending pixel area in chunks of 2: [100, 400], [900, 1600], [2500]
+    assert recorded_batches == [[100, 400], [900, 1600], [2500]]
+    # Original crop order must be preserved, with spaces stripped and ellipsis/digits normalized
+    assert results == [
+        "テスト９００．．．",
+        "テスト１００．．．",
+        "テスト２５００．．．",
+        "テスト４００．．．",
+        "テスト１６００．．．",
+    ]
+
+
+def test_fast_manga_ocr_read_batch_falls_back_to_single_crop_on_oom():
+    from server.ocr.engine import _FastMangaOcr
+
+    batch_sizes_seen: list[int] = []
+
+    class FakePixelTensor:
+        def __init__(self, areas: list[int]) -> None:
+            self.areas = areas
+
+        def to(self, device=None, dtype=None):
+            return self
+
+    class FakeProcessor:
+        def __call__(self, imgs, return_tensors="pt"):
+            return SimpleNamespace(pixel_values=FakePixelTensor([i.width * i.height for i in imgs]))
+
+    class OomOnBatchModel:
+        device = "cpu"
+
+        def generate(self, pixel_values, max_length=300):
+            batch_sizes_seen.append(len(pixel_values.areas))
+            if len(pixel_values.areas) > 1:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 256.00 MiB")
+            return list(pixel_values.areas)
+
+    class FakeTokenizer:
+        def batch_decode(self, generated_ids, skip_special_tokens=True):
+            return [f"台詞{area}" for area in generated_ids]
+
+    fast_ocr = _FastMangaOcr(
+        use_cuda=False,
+        use_fp16=False,
+        processor=FakeProcessor(),
+        tokenizer=FakeTokenizer(),
+        model=OomOnBatchModel(),
+    )
+
+    crops = [
+        Image.new("RGB", (30, 30), (255, 255, 255)),  # 900
+        Image.new("RGB", (10, 10), (255, 255, 255)),  # 100
+        Image.new("RGB", (20, 20), (255, 255, 255)),  # 400
+    ]
+
+    results = fast_ocr.read_batch(crops, batch_size=3)
+    assert batch_sizes_seen == [3, 1, 1, 1]
+    assert results == ["台詞９００", "台詞１００", "台詞４００"]
+
+
+def test_read_page_bubbles_uses_batched_ja_ocr_for_explicit_and_auto_modes():
+    class FakeBatchJaOcr:
+        def __init__(self) -> None:
+            self.single_calls: list[int] = []
+            self.batch_calls: list[list[tuple[int, float]]] = []
+
+        def __call__(self, img: Image.Image) -> str:
+            self.single_calls.append(img.width * img.height)
+            return f"単体{img.width}あ"
+
+        def read_batch(self, imgs: list[Image.Image], batch_size: int = 6) -> list[str]:
+            self.batch_calls.append([(im.width * im.height, float(np.asarray(im).mean())) for im in imgs])
+            return [f"一括{im.width}あ" for im in imgs]
+
+    crops = [
+        (Image.new("RGB", (100, 100), (255, 255, 255)), False),  # 10000 (probe 1)
+        (Image.new("RGB", (20, 20), (10, 10, 10)), True),        # 400 (dark -> inverted > 235)
+        (Image.new("RGB", (80, 80), (255, 255, 255)), False),    # 6400 (probe 2)
+        (Image.new("RGB", (40, 40), (255, 255, 255)), False),    # 1600
+    ]
+
+    # 1. Explicit lang_hint="ja" with >1 crops batches all 4 crops in one read_batch call
+    ja_explicit = FakeBatchJaOcr()
+    engine1 = OcrEngine(device="cpu")
+    engine1._ja_ocr = ja_explicit
+    lang1, texts1 = engine1.read_page_bubbles(crops, lang_hint="ja", aspect_ratio=0.7)
+    assert lang1 == "ja"
+    assert texts1 == ["一括100あ", "一括20あ", "一括80あ", "一括40あ"]
+    assert ja_explicit.single_calls == []
+    assert len(ja_explicit.batch_calls) == 1
+    assert ja_explicit.batch_calls[0][1][1] > 235  # dark crop was inverted before batching
+
+    # 2. Auto mode probes top-2 largest crops individually, then batches remaining 2 crops
+    ja_auto = FakeBatchJaOcr()
+    engine2 = OcrEngine(device="cpu")
+    engine2._ja_ocr = ja_auto
+    lang2, texts2 = engine2.read_page_bubbles(crops, lang_hint="auto", aspect_ratio=0.7)
+    assert lang2 == "ja"
+    assert ja_auto.single_calls == [10000, 6400]
+    assert len(ja_auto.batch_calls) == 1
+    assert [area for area, _mean in ja_auto.batch_calls[0]] == [400, 1600]
+    assert texts2 == ["単体100あ", "一括20あ", "単体80あ", "一括40あ"]

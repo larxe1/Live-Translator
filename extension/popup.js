@@ -17,7 +17,9 @@ const siteToggle = hasDom ? document.getElementById("siteToggle") : null;
 const floatingToggle = hasDom ? document.getElementById("floatingToggle") : null;
 const preloadToggle = hasDom ? document.getElementById("preloadToggle") : null;
 const langButtons = hasDom ? Array.from(document.querySelectorAll(".lang-btn")) : [];
+const jpHonorificsSelect = hasDom ? document.getElementById("jpHonorificsSelect") : null;
 const engineModeSelect = hasDom ? document.getElementById("engineModeSelect") : null;
+const idleUnloadSelect = hasDom ? document.getElementById("idleUnloadSelect") : null;
 const geminiKeyInput = hasDom ? document.getElementById("geminiKeyInput") : null;
 const saveGeminiKeyBtn = hasDom ? document.getElementById("saveGeminiKeyBtn") : null;
 const clearGeminiKeyBtn = hasDom ? document.getElementById("clearGeminiKeyBtn") : null;
@@ -83,9 +85,9 @@ let healthPollStartedAt = 0;
 
 function getLocalVersion() {
   try {
-    return chrome.runtime?.getManifest?.()?.version || "1.4.0";
+    return chrome.runtime?.getManifest?.()?.version || "1.5.0";
   } catch (_err) {
-    return "1.4.0";
+    return "1.5.0";
   }
 }
 
@@ -375,6 +377,7 @@ function applyGpuGuardNotice(gpuGuard, noticeEl = gpuGuardNotice) {
 }
 
 const VALID_TRANSLATION_MODES = new Set(["hybrid", "local", "gemini"]);
+const VALID_JP_HONORIFICS = new Set(["keep", "adapt"]);
 
 function formatLocalModelLabel(modelName) {
   const raw = String(modelName || "").trim();
@@ -423,13 +426,53 @@ function formatGeminiKeyStatus(data) {
   };
 }
 
-function applySettingsResponse(data, dom = { engineModeSelect, geminiKeyStatus }) {
+function applySettingsResponse(
+  data,
+  dom = { engineModeSelect, geminiKeyStatus, jpHonorificsSelect, idleUnloadSelect }
+) {
   if (!data || typeof data !== "object") return;
   const mode = String(data.translation_mode || "").trim().toLowerCase();
   if (dom.engineModeSelect && VALID_TRANSLATION_MODES.has(mode)) {
     const isFocused = hasDom && document.activeElement === dom.engineModeSelect;
     if (!isFocused) {
       dom.engineModeSelect.value = mode;
+    }
+  }
+  const honorifics = String(data.jp_honorifics || "").trim().toLowerCase();
+  if (dom.jpHonorificsSelect && VALID_JP_HONORIFICS.has(honorifics)) {
+    const isFocused = hasDom && document.activeElement === dom.jpHonorificsSelect;
+    if (!isFocused) {
+      dom.jpHonorificsSelect.value = honorifics;
+    }
+  }
+  if (
+    dom.idleUnloadSelect &&
+    data.idle_unload_minutes !== undefined &&
+    data.idle_unload_minutes !== null &&
+    data.idle_unload_minutes !== ""
+  ) {
+    const numIdle = Number(data.idle_unload_minutes);
+    if (Number.isFinite(numIdle)) {
+      const idleStr = String(Math.trunc(numIdle));
+      const isFocused = hasDom && document.activeElement === dom.idleUnloadSelect;
+      if (!isFocused) {
+        const opts = dom.idleUnloadSelect.options;
+        if (opts && typeof Array.from === "function") {
+          const hasOpt = Array.from(opts).some((o) => String(o.value) === idleStr);
+          if (
+            !hasOpt &&
+            hasDom &&
+            typeof document.createElement === "function" &&
+            typeof dom.idleUnloadSelect.appendChild === "function"
+          ) {
+            const opt = document.createElement("option");
+            opt.value = idleStr;
+            opt.textContent = idleStr === "0" ? "Never (0)" : `${idleStr} min`;
+            dom.idleUnloadSelect.appendChild(opt);
+          }
+        }
+        dom.idleUnloadSelect.value = idleStr;
+      }
     }
   }
   if (dom.geminiKeyStatus && ("gemini_configured" in data || "gemini_key_hint" in data)) {
@@ -454,6 +497,8 @@ function applyHealthUI(
     gpuGuardNotice,
     engineModeSelect,
     geminiKeyStatus,
+    jpHonorificsSelect,
+    idleUnloadSelect,
   }
 ) {
   if (!h || typeof h !== "object") return { ready: false, notice: formatGpuGuardNotice(null) };
@@ -555,6 +600,8 @@ function applyCachedHealthSnapshot(
     gpuGuardNotice,
     engineModeSelect,
     geminiKeyStatus,
+    jpHonorificsSelect,
+    idleUnloadSelect,
   }
 ) {
   if (!snapshot || typeof snapshot !== "object") return false;
@@ -802,7 +849,9 @@ async function initPopup() {
       (await chrome.storage.local.get([
         "enabledDomains",
         "langMode",
+        "jpHonorifics",
         "translationMode",
+        "idleUnloadMinutes",
         "includeFloating",
         "preloadWholeChapter",
         "glossary",
@@ -834,6 +883,18 @@ async function initPopup() {
   }
 
   renderLangButtons(stored.langMode || "auto");
+  if (jpHonorificsSelect) {
+    const storedHonorifics = String(stored.jpHonorifics || "keep").trim().toLowerCase();
+    jpHonorificsSelect.value = VALID_JP_HONORIFICS.has(storedHonorifics) ? storedHonorifics : "keep";
+  }
+  if (idleUnloadSelect) {
+    const rawIdle = stored.idleUnloadMinutes;
+    if (rawIdle !== undefined && rawIdle !== null && rawIdle !== "" && Number.isFinite(Number(rawIdle))) {
+      idleUnloadSelect.value = String(Math.trunc(Number(rawIdle)));
+    } else {
+      idleUnloadSelect.value = "12";
+    }
+  }
   if (engineModeSelect) {
     const storedMode = String(stored.translationMode || "").trim().toLowerCase();
     if (VALID_TRANSLATION_MODES.has(storedMode)) {
@@ -933,6 +994,58 @@ if (engineModeSelect) {
       void refreshHealthAndPoll();
     } else {
       showFeedback("Engine mode saved locally (server offline)");
+    }
+  });
+}
+
+if (jpHonorificsSelect) {
+  jpHonorificsSelect.addEventListener("change", async () => {
+    const raw = String(jpHonorificsSelect.value || "keep").trim().toLowerCase();
+    const jpHonorifics = VALID_JP_HONORIFICS.has(raw) ? raw : "keep";
+    try {
+      await chrome.storage.local.set({ jpHonorifics });
+    } catch (_err) {
+      // Ignore storage write failures.
+    }
+    const res = await sendBgMessage({
+      type: "SAVE_SETTINGS",
+      jp_honorifics: jpHonorifics,
+    });
+    if (res?.ok) {
+      applySettingsResponse(res);
+      showFeedback(
+        jpHonorifics === "adapt"
+          ? "JP honorifics set to adapt to English"
+          : "JP honorifics kept (-san, -kun, -senpai)"
+      );
+    } else {
+      showFeedback("JP honorifics saved locally (server offline)");
+    }
+  });
+}
+
+if (idleUnloadSelect) {
+  idleUnloadSelect.addEventListener("change", async () => {
+    const parsed = Number(idleUnloadSelect.value);
+    const idleUnloadMinutes = Number.isFinite(parsed) ? Math.trunc(parsed) : 12;
+    try {
+      await chrome.storage.local.set({ idleUnloadMinutes });
+    } catch (_err) {
+      // Ignore storage write failures.
+    }
+    const res = await sendBgMessage({
+      type: "SAVE_SETTINGS",
+      idle_unload_minutes: idleUnloadMinutes,
+    });
+    if (res?.ok) {
+      applySettingsResponse(res);
+      showFeedback(
+        idleUnloadMinutes === 0
+          ? "Idle VRAM unload disabled"
+          : `Idle VRAM unload set to ${idleUnloadMinutes} min`
+      );
+    } else {
+      showFeedback("Idle unload timeout saved locally (server offline)");
     }
   });
 }

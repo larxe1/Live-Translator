@@ -117,6 +117,254 @@ def classify_script(texts: list[str], aspect_ratio: float) -> Literal["ja", "ko"
     return "ko" if _is_tall_webtoon_aspect(aspect_ratio) else "ja"
 
 
+def _post_process_ja(text: str) -> str:
+    """Apply manga-ocr Japanese post-processing (strip whitespace, ellipses, halfwidth ASCII/digits)."""
+    cleaned = "".join(text.split())
+    cleaned = cleaned.replace("…", "...")
+    cleaned = re.sub(r"[・.]{2,}", lambda m: (m.end() - m.start()) * ".", cleaned)
+    try:
+        import jaconv
+
+        cleaned = jaconv.h2z(cleaned, ascii=True, digit=True)
+    except ImportError:
+        pass
+    return cleaned
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if an exception indicates a CUDA out-of-memory condition."""
+    try:
+        import torch
+
+        if hasattr(torch.cuda, "OutOfMemoryError") and isinstance(exc, torch.cuda.OutOfMemoryError):
+            return True
+    except Exception:
+        pass
+    return "out of memory" in str(exc).lower()
+
+
+class _FastMangaOcr:
+    """Direct fp16-first manga-ocr loader and mini-batched GPU inference wrapper."""
+
+    MODEL_ID = "kha-white/manga-ocr-base"
+
+    def __init__(
+        self,
+        pretrained_model_name_or_path: str = MODEL_ID,
+        *,
+        use_cuda: bool = True,
+        use_fp16: bool | None = None,
+        processor: Any = None,
+        tokenizer: Any = None,
+        model: Any = None,
+        progress_cb: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.model_id = pretrained_model_name_or_path
+        self.use_cuda = bool(use_cuda)
+        self.use_fp16 = bool(use_cuda) if use_fp16 is None else bool(use_fp16)
+
+        if processor is not None and tokenizer is not None and model is not None:
+            self.processor = processor
+            self.tokenizer = tokenizer
+            self.model = model
+            return
+
+        import torch
+        from transformers import AutoTokenizer, VisionEncoderDecoderModel, ViTImageProcessor
+
+        actual_cuda = bool(use_cuda and torch.cuda.is_available())
+        self.use_cuda = actual_cuda
+
+        try:
+            self.processor = ViTImageProcessor.from_pretrained(self.model_id, local_files_only=True)
+        except OSError:
+            self.processor = ViTImageProcessor.from_pretrained(self.model_id, local_files_only=False)
+
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                self.model_id,
+                tokenizer_type="bert-japanese",
+                local_files_only=True,
+            )
+        except OSError:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                self.model_id,
+                tokenizer_type="bert-japanese",
+                local_files_only=False,
+            )
+
+        def _load_ved(*, local_only: bool, dtype_val: Any) -> Any:
+            try:
+                return VisionEncoderDecoderModel.from_pretrained(
+                    self.model_id,
+                    local_files_only=local_only,
+                    low_cpu_mem_usage=True,
+                    torch_dtype=dtype_val,
+                )
+            except TypeError:
+                try:
+                    return VisionEncoderDecoderModel.from_pretrained(
+                        self.model_id,
+                        local_files_only=local_only,
+                        low_cpu_mem_usage=True,
+                        dtype=dtype_val,
+                    )
+                except TypeError:
+                    return VisionEncoderDecoderModel.from_pretrained(
+                        self.model_id,
+                        local_files_only=local_only,
+                    )
+
+        def _load_ved_with_offline_fallback(dtype_val: Any) -> Any:
+            try:
+                return _load_ved(local_only=True, dtype_val=dtype_val)
+            except OSError:
+                return _load_ved(local_only=False, dtype_val=dtype_val)
+
+        target_dtype = torch.float16 if actual_cuda else torch.float32
+        loaded_fp16 = actual_cuda
+        try:
+            loaded_model = _load_ved_with_offline_fallback(target_dtype)
+        except Exception as exc:
+            if not actual_cuda:
+                raise
+            logger.warning("manga-ocr fp16 load failed; falling back to fp32: %s", exc)
+            loaded_model = _load_ved_with_offline_fallback(torch.float32)
+            loaded_fp16 = False
+
+        loaded_model.eval()
+        if actual_cuda:
+            loaded_model.to("cuda")
+            if loaded_fp16 and getattr(loaded_model, "dtype", None) != torch.float16:
+                try:
+                    loaded_model.half()
+                except Exception as exc:
+                    logger.warning("manga-ocr fp16 conversion failed; falling back to fp32: %s", exc)
+                    loaded_model.float()
+                    loaded_fp16 = False
+        else:
+            loaded_model.to("cpu")
+            loaded_fp16 = False
+
+        self.model = loaded_model
+        self.use_fp16 = loaded_fp16
+
+        if actual_cuda:
+            if progress_cb is not None:
+                try:
+                    progress_cb("warming_ocr_gpu", "Warming up OCR on GPU")
+                except Exception:
+                    pass
+            warmup_img = Image.new("RGB", (64, 64), (255, 255, 255))
+            try:
+                with torch.inference_mode():
+                    self(warmup_img, max_new_tokens=2)
+            except Exception as exc:
+                if not self.use_fp16:
+                    raise
+                logger.warning("manga-ocr fp16 warmup failed; falling back to fp32: %s", exc)
+                torch.cuda.empty_cache()
+                self.model.float()
+                self.use_fp16 = False
+                with torch.inference_mode():
+                    self(warmup_img, max_new_tokens=2)
+
+    def _clear_cuda_cache(self) -> None:
+        if not self.use_cuda:
+            return
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def _prepare_pil(self, img_or_path: Any) -> Image.Image:
+        if isinstance(img_or_path, (str, Path)):
+            with Image.open(img_or_path) as opened:
+                return opened.convert("L").convert("RGB")
+        if isinstance(img_or_path, Image.Image):
+            return img_or_path.convert("L").convert("RGB")
+        raise ValueError(
+            f"img_or_path must be a path or PIL.Image, instead got: {img_or_path}"
+        )
+
+    def _move_pixel_values(self, pixel_values: Any) -> Any:
+        target_device = getattr(self.model, "device", "cuda" if self.use_cuda else "cpu")
+        if hasattr(pixel_values, "to"):
+            if self.use_fp16:
+                try:
+                    import torch
+
+                    return pixel_values.to(device=target_device, dtype=torch.float16)
+                except Exception:
+                    return pixel_values.to(target_device)
+            return pixel_values.to(target_device)
+        return pixel_values
+
+    def _run_batch_chunk(
+        self,
+        chunk_imgs: list[Image.Image],
+        *,
+        max_new_tokens: int | None = None,
+    ) -> list[str]:
+        inputs = self.processor(chunk_imgs, return_tensors="pt")
+        raw_pixels = inputs["pixel_values"] if isinstance(inputs, dict) else inputs.pixel_values
+        pixel_values = self._move_pixel_values(raw_pixels)
+        gen_kwargs: dict[str, Any] = (
+            {"max_new_tokens": max_new_tokens}
+            if max_new_tokens is not None
+            else {"max_length": 300}
+        )
+        try:
+            import torch
+
+            with torch.inference_mode():
+                generated_ids = self.model.generate(pixel_values, **gen_kwargs)
+        except ImportError:
+            generated_ids = self.model.generate(pixel_values, **gen_kwargs)
+        if hasattr(generated_ids, "cpu"):
+            generated_ids = generated_ids.cpu()
+        decoded = self.tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
+        return [_post_process_ja(str(t)) for t in decoded]
+
+    def __call__(self, img_or_path: Any, *, max_new_tokens: int | None = None) -> str:
+        pil_img = self._prepare_pil(img_or_path)
+        return self._run_batch_chunk([pil_img], max_new_tokens=max_new_tokens)[0]
+
+    def read_batch(self, imgs: list[Any], batch_size: int = 6) -> list[str]:
+        """OCR multiple crops in area-sorted mini-batches, restoring original order."""
+        if not imgs:
+            return []
+        prepared = [self._prepare_pil(img) for img in imgs]
+        if len(prepared) == 1:
+            return self._run_batch_chunk(prepared)
+
+        effective_batch = max(1, int(batch_size))
+        indexed = sorted(
+            enumerate(prepared),
+            key=lambda item: item[1].width * item[1].height,
+        )
+        results: list[str] = [""] * len(prepared)
+
+        for start in range(0, len(indexed), effective_batch):
+            chunk = indexed[start : start + effective_batch]
+            chunk_imgs = [item[1] for item in chunk]
+            try:
+                chunk_texts = self._run_batch_chunk(chunk_imgs)
+            except Exception as exc:
+                if not _is_cuda_oom(exc):
+                    raise
+                self._clear_cuda_cache()
+                chunk_texts = [self._run_batch_chunk([single_img])[0] for single_img in chunk_imgs]
+
+            for (orig_idx, _), text in zip(chunk, chunk_texts):
+                results[orig_idx] = text
+
+        return results
+
+
 class OcrEngine:
     """Lazy-loading dual OCR engine for Japanese manga and Korean manhwa."""
 
@@ -148,6 +396,12 @@ class OcrEngine:
         use_cuda = self.device.startswith("cuda") and gpu_guard.has_safe_vram_headroom(
             self.min_free_vram_mb
         )
+
+        if getattr(MangaOcr, "__module__", "").startswith("manga_ocr"):
+            self._ja_ocr = _FastMangaOcr(use_cuda=use_cuda, progress_cb=progress_cb)
+            self._ja_fp16 = bool(getattr(self._ja_ocr, "use_fp16", False))
+            return
+
         prev_hf = os.environ.get("HF_HUB_OFFLINE")
         prev_tf = os.environ.get("TRANSFORMERS_OFFLINE")
 
@@ -336,6 +590,30 @@ class OcrEngine:
         parts = [str(entry[1]).strip() for entry in ordered if len(entry) >= 2 and str(entry[1]).strip()]
         return " ".join(parts).strip()
 
+    def _read_ja_batch(self, items: list[tuple[Image.Image, bool]]) -> list[str]:
+        """Run batched Japanese OCR on multiple (crop, is_dark) pairs with CPU OOM fallback."""
+        if self._ja_ocr is None:
+            self.load_ja()
+        prepped = [preprocess_crop_for_ocr(crop, is_dark=is_dark) for crop, is_dark in items]
+        try:
+            try:
+                raw_texts = self._run_with_inference_mode(self._ja_ocr.read_batch, prepped)
+            except Exception as exc:
+                if _is_cuda_oom(exc) and self.device.startswith("cuda"):
+                    self.device = "cpu"
+                    self.load_ja()
+                    if callable(getattr(self._ja_ocr, "read_batch", None)):
+                        raw_texts = self._run_with_inference_mode(self._ja_ocr.read_batch, prepped)
+                    else:
+                        raw_texts = [
+                            self._run_with_inference_mode(self._ja_ocr, img) for img in prepped
+                        ]
+                else:
+                    raise
+            return [str(t).strip() for t in raw_texts]
+        finally:
+            del prepped
+
     def read_page_bubbles(
         self,
         crops: list[tuple[Image.Image, bool]],
@@ -350,10 +628,21 @@ class OcrEngine:
             return resolved, []
 
         if lang_hint in ("ja", "ko"):
-            texts = [
-                self.read_bubble(crop, lang=lang_hint, is_dark=is_dark)
-                for crop, is_dark in crops
-            ]
+            if lang_hint == "ja":
+                if self._ja_ocr is None:
+                    self.load_ja()
+                if len(crops) > 1 and callable(getattr(self._ja_ocr, "read_batch", None)):
+                    texts = self._read_ja_batch(crops)
+                else:
+                    texts = [
+                        self.read_bubble(crop, lang="ja", is_dark=is_dark)
+                        for crop, is_dark in crops
+                    ]
+            else:
+                texts = [
+                    self.read_bubble(crop, lang=lang_hint, is_dark=is_dark)
+                    for crop, is_dark in crops
+                ]
             self._maybe_empty_cuda_cache()
             return lang_hint, texts
 
@@ -407,12 +696,30 @@ class OcrEngine:
                 chosen_lang = detected
                 chosen_cache = {}
 
-        final_texts: list[str] = []
-        for idx, (crop, is_dark) in enumerate(crops):
+        final_texts: list[str] = [""] * len(crops)
+        remaining_indices: list[int] = []
+        for idx in range(len(crops)):
             if idx in chosen_cache:
-                final_texts.append(chosen_cache[idx])
+                final_texts[idx] = chosen_cache[idx]
             else:
-                final_texts.append(self.read_bubble(crop, lang=chosen_lang, is_dark=is_dark))
+                remaining_indices.append(idx)
+
+        if remaining_indices:
+            if chosen_lang == "ja":
+                if self._ja_ocr is None:
+                    self.load_ja()
+                if len(remaining_indices) > 1 and callable(getattr(self._ja_ocr, "read_batch", None)):
+                    rem_texts = self._read_ja_batch([crops[idx] for idx in remaining_indices])
+                    for idx, text in zip(remaining_indices, rem_texts):
+                        final_texts[idx] = text
+                else:
+                    for idx in remaining_indices:
+                        crop, is_dark = crops[idx]
+                        final_texts[idx] = self.read_bubble(crop, lang="ja", is_dark=is_dark)
+            else:
+                for idx in remaining_indices:
+                    crop, is_dark = crops[idx]
+                    final_texts[idx] = self.read_bubble(crop, lang=chosen_lang, is_dark=is_dark)
 
         self._maybe_empty_cuda_cache()
         return chosen_lang, final_texts

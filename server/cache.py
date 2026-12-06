@@ -100,8 +100,9 @@ class TranslationCache:
         glossary: dict[str, str] | None = None,
         include_floating: bool = True,
         mode: str = "",
+        jp_honorifics: str = "",
     ) -> str:
-        """Compute versioned deterministic SHA-256 key over image bytes, language, glossary, floating, and mode."""
+        """Compute versioned deterministic SHA-256 key over image bytes, language, glossary, floating, mode, and honorifics."""
         normalized_glossary = json.dumps(
             glossary or {},
             sort_keys=True,
@@ -109,6 +110,7 @@ class TranslationCache:
             separators=(",", ":"),
         )
         normalized_mode = str(mode or "").strip().lower()
+        norm_honorifics = str(jp_honorifics or "").strip().lower()
         hasher = hashlib.sha256()
         hasher.update(CACHE_KEY_VERSION.encode("utf-8"))
         hasher.update(b"\x00")
@@ -121,6 +123,9 @@ class TranslationCache:
         hasher.update(b"1" if include_floating else b"0")
         hasher.update(b"\x00")
         hasher.update(normalized_mode.encode("utf-8"))
+        if norm_honorifics and norm_honorifics != "keep":
+            hasher.update(b"\x00")
+            hasher.update(norm_honorifics.encode("utf-8"))
         return hasher.hexdigest()
 
     def _next_seq(self, conn: sqlite3.Connection) -> int:

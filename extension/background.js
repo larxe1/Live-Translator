@@ -313,7 +313,7 @@ function getLocalManifestVersion(deps = {}) {
   } catch (_err) {
     // Ignore manifest lookup failures.
   }
-  return "1.4.0";
+  return "1.5.0";
 }
 
 async function safeStorageGet(storage, keys) {
@@ -745,6 +745,27 @@ async function resolveTranslateImageBase64(message, referer, signal, fetchImpl, 
   return imageBase64;
 }
 
+function normalizeBubbleBbox(raw) {
+  if (!raw) return null;
+  if (Array.isArray(raw) && raw.length >= 4) {
+    return {
+      x1: Number(raw[0]),
+      y1: Number(raw[1]),
+      x2: Number(raw[2]),
+      y2: Number(raw[3]),
+    };
+  }
+  if (typeof raw === "object" && ("x1" in raw || "x2" in raw)) {
+    return {
+      x1: Number(raw.x1 ?? 0),
+      y1: Number(raw.y1 ?? 0),
+      x2: Number(raw.x2 ?? 0),
+      y2: Number(raw.y2 ?? 0),
+    };
+  }
+  return null;
+}
+
 function buildTranslatePayload(msg, imageBase64, requestId) {
   const payload = {
     image_base64: imageBase64,
@@ -761,6 +782,12 @@ function buildTranslatePayload(msg, imageBase64, requestId) {
   const translationMode = String(msg?.translation_mode || msg?.translationMode || "").trim();
   if (translationMode) {
     payload.translation_mode = translationMode;
+  }
+  const jpHonorifics = String(msg?.jp_honorifics || msg?.jpHonorifics || "")
+    .trim()
+    .toLowerCase();
+  if (jpHonorifics === "keep" || jpHonorifics === "adapt") {
+    payload.jp_honorifics = jpHonorifics;
   }
   return payload;
 }
@@ -902,6 +929,17 @@ async function handleMessage(message, sender = {}, deps = {}) {
         const clearKey = message?.clear_gemini_api_key ?? message?.clearGeminiApiKey;
         if (clearKey !== undefined) {
           payload.clear_gemini_api_key = Boolean(clearKey);
+        }
+        const jpHonorifics = message?.jp_honorifics ?? message?.jpHonorifics;
+        if (jpHonorifics !== undefined && jpHonorifics !== null && String(jpHonorifics).trim() !== "") {
+          payload.jp_honorifics = String(jpHonorifics).trim().toLowerCase();
+        }
+        const idleUnload = message?.idle_unload_minutes ?? message?.idleUnloadMinutes;
+        if (idleUnload !== undefined && idleUnload !== null && idleUnload !== "") {
+          const num = Number(idleUnload);
+          if (Number.isFinite(num)) {
+            payload.idle_unload_minutes = Math.trunc(num);
+          }
         }
         const data = await fetchJson(
           `${serverBase}/settings`,
@@ -1122,6 +1160,68 @@ async function handleMessage(message, sender = {}, deps = {}) {
         if (completedOk) {
           await maybeCheckHealthAfterTranslate(serverBase, fetchImpl, deps);
         }
+      }
+    }
+
+    case "RETRANSLATE_BUBBLE": {
+      const original = String(message?.original || "").trim();
+      if (!original) {
+        return { ok: false, error: "Missing original bubble text" };
+      }
+      try {
+        const referer = message.referer || message.refererUrl || sender?.tab?.url || "";
+        let imageBase64 = message?.imageBase64 || message?.image_base64 || "";
+        if (!imageBase64 && message?.imageUrl) {
+          try {
+            imageBase64 = await fetchImageAsBase64(message.imageUrl, referer, {
+              ...deps,
+              fetch: fetchImpl,
+            });
+          } catch (_imgErr) {
+            imageBase64 = "";
+          }
+        }
+        const rawLang = String(message?.lang || "").trim().toLowerCase();
+        const lang =
+          rawLang === "ja" || rawLang === "ko"
+            ? rawLang
+            : /[\uac00-\ud7af]/.test(original)
+              ? "ko"
+              : "ja";
+        const payload = {
+          original,
+          lang,
+          chapter_id: message?.chapterId || message?.chapter_id || "default",
+          series_id: message?.seriesId || message?.series_id || null,
+          glossary: message?.glossary || {},
+          mode: String(message?.mode || "auto").trim() || "auto",
+          image_base64: imageBase64 || null,
+          bbox: normalizeBubbleBbox(message?.bbox),
+        };
+        const jpHonorifics = String(
+          message?.jp_honorifics || message?.jpHonorifics || ""
+        )
+          .trim()
+          .toLowerCase();
+        if (jpHonorifics === "keep" || jpHonorifics === "adapt") {
+          payload.jp_honorifics = jpHonorifics;
+        }
+        const data = await fetchJson(
+          `${serverBase}/translate/bubble`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+          fetchImpl
+        );
+        return { ok: true, data };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err?.message || String(err),
+          ...(err?.status ? { status: err.status } : {}),
+        };
       }
     }
 
@@ -1478,6 +1578,7 @@ if (typeof module !== "undefined" && module.exports) {
     notifyOpenTabsEngineReady,
     handleMessage,
     handlePortConnect,
+    buildTranslatePayload,
     registerExtensionListeners,
   };
 }

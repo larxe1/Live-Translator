@@ -224,7 +224,7 @@ function createMockWindow(doc, href = "https://mangadex.org/chapter/1") {
   };
 }
 
-test("1. narrow vertical bubble triggers controlled expansion within +25% width / +18% height", () => {
+test("1. narrow vertical bubble triggers controlled expansion within +55% width / +18% height and adds .mlt-bubble-narrow", () => {
   const safeBox = { x1: 120, y1: 80, x2: 175, y2: 340 }; // 55 x 260
   const imgSize = { w: 900, h: 1300 };
   const text = "A giant centipede! Run!";
@@ -232,10 +232,11 @@ test("1. narrow vertical bubble triggers controlled expansion within +25% width 
   const fit = overlay.computeFittedBox(text, safeBox, imgSize);
   assert.ok(fit.fontSizePx >= 11, `Expected fontSizePx >= 11, got ${fit.fontSizePx}`);
   assert.equal(fit.expanded, true);
+  assert.equal(fit.narrow, true);
 
   const expandedW = fit.box.x2 - fit.box.x1;
   const expandedH = fit.box.y2 - fit.box.y1;
-  assert.ok(expandedW <= 55 * 1.25 + 0.001, `Expanded width ${expandedW} exceeded +25%`);
+  assert.ok(expandedW <= 55 * 1.55 + 0.001, `Expanded width ${expandedW} exceeded +55%`);
   assert.ok(expandedH <= 260 * 1.18 + 0.001, `Expanded height ${expandedH} exceeded +18%`);
   assert.ok(fit.box.x1 >= 2 && fit.box.x2 <= 898);
   assert.ok(fit.box.y1 >= 2 && fit.box.y2 <= 1298);
@@ -271,6 +272,7 @@ test("1. narrow vertical bubble triggers controlled expansion within +25% width 
 
   const bubbleEl = handle.element.querySelector(".mlt-bubble");
   assert.ok(bubbleEl.classList.contains("mlt-bubble-expanded"));
+  assert.ok(bubbleEl.classList.contains("mlt-bubble-narrow"));
   handle.destroy();
 });
 
@@ -529,9 +531,9 @@ test("7. look-ahead priority ordering sends visible=0, next 1=1, and defers dist
     const img = doc.createElement("img");
     img.src = `https://cdn.example.org/p${i}.jpg`;
     img.width = 800;
-    img.height = 1400;
+    img.height = 1800;
     img.naturalWidth = 800;
-    img.naturalHeight = 1400;
+    img.naturalHeight = 1800;
     doc.body.appendChild(img);
     pages.push(img);
   }
@@ -926,7 +928,7 @@ test("14. neighbor-aware collision clamping prevents side-by-side and overlappin
   handle.destroy();
 });
 
-test("15. body-level hover tooltip portal opens on mouseenter, flips near top edge, and closes cleanly", () => {
+test("15. body-level hover tooltip portal opens on mouseenter, flips near top edge, and closes cleanly", async () => {
   const doc = createMockDocument();
   const win = createMockWindow(doc);
   win.innerWidth = 1024;
@@ -982,8 +984,10 @@ test("15. body-level hover tooltip portal opens on mouseenter, flips near top ed
   );
   assert.ok(parseFloat(portal.style.left) >= 8, "Portal left must clamp inside [8, vw - 8]");
 
-  // Hides on mouseleave.
+  // Hides on mouseleave after ~180ms hover-bridge grace timer.
   hitEl.dispatchEvent({ type: "mouseleave" });
+  assert.equal(portal.style.display, "block");
+  await new Promise((r) => setTimeout(r, 220));
   assert.equal(portal.style.display, "none");
 
   // Opens on focusin and hides on Alt peek.
@@ -1347,4 +1351,220 @@ test("20. floating HUD pill rescan button scans, clears errors, re-translates 0-
   assert.equal(doc.querySelector(".mlt-bubble-text")?.textContent, "Found it!");
 
   controller.teardown();
+});
+
+test("21. narrow vertical JP bubble expands up to 1.55x (vs 1.25x normal), clamps to neighbors/bounds, and styles .mlt-bubble-narrow", () => {
+  // Narrow vertical bubble (50 x 260: H/W = 5.2 > 2.2, W < 140) expands up to 1.55x (77.5px)
+  const narrowSafe = { x1: 200, y1: 100, x2: 250, y2: 360 }; // 50 x 260
+  const narrowFit = overlay.computeFittedBox("Extraordinary!", narrowSafe, { w: 900, h: 1300 });
+  const narrowW = narrowFit.box.x2 - narrowFit.box.x1;
+  assert.equal(narrowFit.narrow, true);
+  assert.equal(narrowFit.expanded, true);
+  assert.ok(narrowW > 50 * 1.25, `Expected narrow bubble to expand beyond 1.25x, got ${narrowW}`);
+  assert.ok(narrowW <= 50 * 1.55 + 0.001, `Expected narrow bubble <= 1.55x, got ${narrowW}`);
+
+  // Non-narrow bubble (150 x 260: W >= 140) stays capped at 1.25x
+  const wideSafe = { x1: 300, y1: 100, x2: 450, y2: 360 }; // 150 x 260
+  const wideFit = overlay.computeFittedBox(
+    "Supercalifragilisticexpialidocious!",
+    wideSafe,
+    { w: 900, h: 1300 }
+  );
+  assert.equal(wideFit.narrow, false);
+  assert.ok(wideFit.box.x2 - wideFit.box.x1 <= 150 * 1.25 + 0.001);
+
+  // Neighbor clamping still strictly blocks narrow 1.55x expansion from crossing neighbor box
+  const neighborSafe = { x1: 256, y1: 100, x2: 310, y2: 360 }; // 6px gap on right
+  const clampedFit = overlay.computeFittedBox("Extraordinary!", narrowSafe, { w: 900, h: 1300 }, {
+    neighborBoxes: [neighborSafe],
+  });
+  assert.ok(
+    clampedFit.box.x2 <= neighborSafe.x1 - 2,
+    `Narrow bubble overlapped neighbor: ${clampedFit.box.x2} > ${neighborSafe.x1 - 2}`
+  );
+
+  // Page bounds clamping
+  const edgeSafe = { x1: 4, y1: 100, x2: 54, y2: 360 };
+  const edgeFit = overlay.computeFittedBox("Extraordinary!", edgeSafe, { w: 900, h: 1300 });
+  assert.ok(edgeFit.box.x1 >= 2);
+
+  // CSS rules for .mlt-bubble-narrow + interactive tooltip portal
+  const css = fs.readFileSync(path.resolve(__dirname, "../extension/styles.css"), "utf8");
+  assert.match(css, /\.mlt-bubble-narrow\s+\.mlt-bubble-text\s*\{[^}]*overflow-wrap\s*:\s*break-word/i);
+  assert.match(css, /\.mlt-bubble-narrow\s+\.mlt-bubble-text\s*\{[^}]*hyphens\s*:\s*auto/i);
+  assert.match(css, /\.mlt-tooltip-portal\s*\{[^}]*pointer-events\s*:\s*auto/i);
+  assert.match(css, /\.mlt-tooltip-portal-orig\s*\{[^}]*user-select\s*:\s*text/i);
+  assert.match(css, /\.mlt-tooltip-actions\s*\{/);
+});
+
+test("22. interactive JP tooltip portal handles hover-bridge, Copy JP, Jisho, Retry, Local 18+, and Korean hiding", async () => {
+  const doc = createMockDocument();
+  const win = createMockWindow(doc);
+  win.innerWidth = 1024;
+  win.innerHeight = 768;
+
+  const copiedTexts = [];
+  const openedUrls = [];
+  win.navigator = {
+    clipboard: {
+      async writeText(txt) {
+        copiedTexts.push(txt);
+      },
+    },
+  };
+  win.open = (url, target, features) => {
+    openedUrls.push({ url, target, features });
+  };
+
+  const img = doc.createElement("img");
+  img.width = 800;
+  img.height = 1200;
+  doc.body.appendChild(img);
+
+  const retranslateCalls = [];
+  const session = overlay.createOverlaySession(
+    img,
+    {
+      lang: "ja",
+      width: 800,
+      height: 1200,
+      bubbles: [
+        {
+          id: 0,
+          bbox: [100, 100, 300, 260],
+          safe_box: [110, 110, 290, 250],
+          original: "やめてくれ！",
+          translated: "Stop it!",
+        },
+        {
+          id: 1,
+          bbox: [340, 100, 540, 260],
+          safe_box: [350, 110, 530, 250],
+          original: "멈춰!",
+          translated: "Hold it!",
+        },
+      ],
+    },
+    {
+      document: doc,
+      window: win,
+      onRetranslateBubble: async ({ bubble, mode }) => {
+        retranslateCalls.push({ id: bubble.id, mode, original: bubble.original });
+        if (mode === "local_uncensored") {
+          return { translated: "Knock it off!", provider: "local:uncensored" };
+        }
+        return { translated: "Please stop!", provider: "gemini" };
+      },
+    }
+  );
+
+  session.addBubble({ id: 0, translated: "Stop it!" });
+  session.addBubble({ id: 1, translated: "Hold it!" });
+  session.finish();
+
+  const hits = session.overlayEl.querySelectorAll(".mlt-bubble-hit");
+  const jpHit = hits[0];
+  const koHit = hits[1];
+  jpHit.getBoundingClientRect = () => ({ left: 200, top: 200, width: 120, height: 80 });
+  koHit.getBoundingClientRect = () => ({ left: 400, top: 200, width: 120, height: 80 });
+
+  // Open JP bubble tooltip
+  jpHit.dispatchEvent({ type: "mouseenter" });
+  const portal = doc.body.querySelector(".mlt-tooltip-portal");
+  assert.equal(portal.style.display, "block");
+
+  const copyBtn = portal.querySelectorAll("button").find((b) => b.dataset.action === "copy");
+  const jishoBtn = portal.querySelectorAll("button").find((b) => b.dataset.action === "jisho");
+  const retryBtn = portal.querySelectorAll("button").find((b) => b.dataset.action === "retranslate");
+  const localBtn = portal.querySelectorAll("button").find((b) => b.dataset.action === "retranslate-local");
+
+  assert.ok(copyBtn && jishoBtn && retryBtn && localBtn);
+  assert.equal(jishoBtn.hidden, false);
+  assert.equal(localBtn.hidden, false);
+
+  // Hover-bridge: leaving hitEl and entering portalEl within 180ms keeps portal open!
+  jpHit.dispatchEvent({ type: "mouseleave" });
+  await new Promise((r) => setTimeout(r, 60));
+  portal.dispatchEvent({ type: "mouseenter" });
+  await new Promise((r) => setTimeout(r, 170));
+  assert.equal(portal.style.display, "block", "Portal should remain visible while hovered");
+
+  // Action: Copy JP
+  copyBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(copiedTexts, ["やめてくれ！"]);
+  assert.equal(copyBtn.textContent, "Copied!");
+
+  // Action: Jisho
+  jishoBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  assert.equal(openedUrls.length, 1);
+  assert.equal(
+    openedUrls[0].url,
+    `https://jisho.org/search/${encodeURIComponent("やめてくれ！")}`
+  );
+
+  // Action: Retry -> updates bubble + portal in-place
+  retryBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(retranslateCalls[0], { id: 0, mode: "auto", original: "やめてくれ！" });
+  assert.equal(session.overlayEl.querySelectorAll(".mlt-bubble-text")[0].textContent, "Please stop!");
+  assert.equal(portal.querySelector(".mlt-tooltip-portal-en").textContent, "Please stop!");
+
+  // Action: Local 18+ -> calls mode: "local_uncensored" and updates in-place
+  localBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(retranslateCalls[1], {
+    id: 0,
+    mode: "local_uncensored",
+    original: "やめてくれ！",
+  });
+  assert.equal(session.overlayEl.querySelectorAll(".mlt-bubble-text")[0].textContent, "Knock it off!");
+
+  // Leaving portal hides after ~180ms
+  portal.dispatchEvent({ type: "mouseleave" });
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(portal.style.display, "none");
+
+  // Korean bubble in a ko session hides Jisho and Local 18+
+  const koImg = doc.createElement("img");
+  koImg.width = 800;
+  koImg.height = 1200;
+  doc.body.appendChild(koImg);
+  const koSession = overlay.createOverlaySession(
+    koImg,
+    {
+      lang: "ko",
+      width: 800,
+      height: 1200,
+      bubbles: [
+        {
+          id: 0,
+          bbox: [100, 100, 300, 260],
+          safe_box: [110, 110, 290, 250],
+          original: "멈춰!",
+          translated: "Hold it!",
+        },
+      ],
+    },
+    { document: doc, window: win }
+  );
+  koSession.addBubble({ id: 0, translated: "Hold it!" });
+  const koOnlyHit = koSession.overlayEl.querySelector(".mlt-bubble-hit");
+  koOnlyHit.getBoundingClientRect = () => ({ left: 200, top: 200, width: 120, height: 80 });
+  koOnlyHit.dispatchEvent({ type: "mouseenter" });
+  assert.equal(copyBtn.hidden, false);
+  assert.equal(retryBtn.hidden, false);
+  assert.equal(jishoBtn.hidden, true);
+  assert.equal(localBtn.hidden, true);
+
+  // Missing navigator.clipboard and window.open never crash
+  delete win.navigator;
+  delete win.open;
+  assert.doesNotThrow(() => {
+    copyBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+    jishoBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  });
+
+  koSession.destroy();
+  session.destroy();
 });

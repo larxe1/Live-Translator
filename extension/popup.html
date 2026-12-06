@@ -314,6 +314,30 @@
       border-color: var(--accent);
     }
 
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+
+    .setting-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    select.engine-select.setting-select {
+      width: auto;
+      min-width: 148px;
+      max-width: 188px;
+      margin-bottom: 0;
+    }
+
     .gemini-key-row {
       display: grid;
       grid-template-columns: 1fr auto auto;
@@ -519,7 +543,7 @@
   <div class="header">
     <div class="title-row">
       <div class="title">Live Manga Translator</div>
-      <span class="version-badge" id="versionBadge">v1.4.0</span>
+      <span class="version-badge" id="versionBadge">v1.5.0</span>
     </div>
     <div class="status-pill" id="statusPill">
       <span class="status-dot" id="statusDot"></span>
@@ -552,6 +576,13 @@
       <button type="button" class="lang-btn" data-lang="auto">Auto</button>
       <button type="button" class="lang-btn" data-lang="ja">Japanese</button>
       <button type="button" class="lang-btn" data-lang="ko">Korean</button>
+    </div>
+    <div class="setting-row">
+      <label class="setting-label" for="jpHonorificsSelect">JP Honorifics</label>
+      <select id="jpHonorificsSelect" class="engine-select setting-select" aria-label="JP Honorifics">
+        <option value="keep">Keep (-san, -kun, -senpai)</option>
+        <option value="adapt">Adapt to English</option>
+      </select>
     </div>
   </div>
 
@@ -646,6 +677,18 @@
         <input type="checkbox" id="preloadToggle" />
         <span class="slider"></span>
       </label>
+    </div>
+    <div class="advanced-toggle-row">
+      <div class="site-label">
+        <span class="site-label-main">Idle VRAM unload</span>
+        <span class="site-host">Unload local LLM after inactivity</span>
+      </div>
+      <select id="idleUnloadSelect" class="engine-select setting-select" aria-label="Idle VRAM unload">
+        <option value="3">3 min</option>
+        <option value="12" selected>12 min (Default)</option>
+        <option value="30">30 min</option>
+        <option value="0">Never (0)</option>
+      </select>
     </div>
     <div class="server-row">
       <input type="url" id="serverUrlInput" placeholder="http://127.0.0.1:8765" />

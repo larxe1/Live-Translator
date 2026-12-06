@@ -583,7 +583,6 @@ def main() -> int:
     own = os.getpid()
     try:
         os.chdir(str(root))
-        try_git_pull(root, build_env(root))
         return supervise(root)
     finally:
         remove_pid_file(root, only_if_pid=own)

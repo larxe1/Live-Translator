@@ -28,6 +28,7 @@ from server import gpu_guard
 from server.cache import TranslationCache
 from server.config import (
     AppConfig,
+    VALID_JP_HONORIFICS,
     VALID_TRANSLATION_MODES,
     enforce_d_drive_env,
     get_gemini_api_key,
@@ -44,6 +45,8 @@ from server.schemas import (
     GlossaryUpdateRequest,
     HealthResponse,
     MemoryClearRequest,
+    RetranslateBubbleRequest,
+    RetranslateBubbleResponse,
     SettingsUpdateRequest,
     SettingsUpdateResponse,
     TranslateRequest,
@@ -180,10 +183,24 @@ def _normalize_optional_mode(raw: Any) -> str | None:
     return mode
 
 
+def _normalize_optional_honorifics(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if not val:
+        return None
+    if val not in VALID_JP_HONORIFICS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"jp_honorifics must be one of {VALID_JP_HONORIFICS}",
+        )
+    return val
+
+
 async def _parse_translate_request(
     request: Request,
     max_image_bytes: int,
-) -> tuple[bytes, Literal["auto", "ja", "ko"], str, int, dict[str, str], str | None, bool, str | None, str | None]:
+) -> tuple[bytes, Literal["auto", "ja", "ko"], str, int, dict[str, str], str | None, bool, str | None, str | None, str | None]:
     """Parse multipart or JSON translation request and enforce payload limits."""
     content_length_hdr = request.headers.get("content-length")
     if content_length_hdr:
@@ -206,6 +223,7 @@ async def _parse_translate_request(
     include_floating = True
     series_id: str | None = None
     translation_mode: str | None = None
+    jp_honorifics: str | None = None
     image_bytes: bytes = b""
 
     if "multipart/form-data" in content_type:
@@ -234,6 +252,7 @@ async def _parse_translate_request(
         series_raw = form.get("series_id")
         series_id = str(series_raw).strip() or None if series_raw is not None else None
         translation_mode = _normalize_optional_mode(form.get("translation_mode"))
+        jp_honorifics = _normalize_optional_honorifics(form.get("jp_honorifics"))
         glossary_raw = form.get("glossary")
         if glossary_raw:
             try:
@@ -265,6 +284,7 @@ async def _parse_translate_request(
         include_floating = req.include_floating
         series_id = req.series_id.strip() or None if req.series_id is not None else None
         translation_mode = _normalize_optional_mode(req.translation_mode)
+        jp_honorifics = _normalize_optional_honorifics(req.jp_honorifics)
 
     if not image_bytes:
         raise HTTPException(status_code=400, detail="Empty image payload")
@@ -279,6 +299,7 @@ async def _parse_translate_request(
         include_floating,
         series_id,
         translation_mode,
+        jp_honorifics,
     )
 
 
@@ -529,13 +550,25 @@ def _is_llama_proc_alive(mgr: LlamaServerManager) -> bool:
     return proc is not None and proc.poll() is None
 
 
-async def _idle_watchdog_loop(app: FastAPI, idle_unload_minutes: int) -> None:
+async def _idle_watchdog_loop(app: FastAPI, idle_unload_minutes: int = 12) -> None:
     """Stop llama-server after prolonged inactivity to free GPU VRAM until next request."""
-    idle_seconds = max(1, int(idle_unload_minutes)) * 60.0
-    check_interval = min(30.0, idle_seconds / 2.0)
     try:
         while True:
+            raw_minutes = getattr(getattr(app.state, "cfg", None), "idle_unload_minutes", idle_unload_minutes)
+            cur_minutes = int(raw_minutes) if raw_minutes is not None else int(idle_unload_minutes)
+            if cur_minutes <= 0:
+                await asyncio.sleep(30.0)
+                continue
+            idle_seconds = max(1, cur_minutes) * 60.0
+            check_interval = min(30.0, idle_seconds / 2.0)
             await asyncio.sleep(check_interval)
+
+            raw_after = getattr(getattr(app.state, "cfg", None), "idle_unload_minutes", cur_minutes)
+            cur_after = int(raw_after) if raw_after is not None else cur_minutes
+            if cur_after <= 0:
+                continue
+            idle_seconds = max(1, cur_after) * 60.0
+
             mgr: LlamaServerManager | None = app.state.llama_manager
             if mgr is not None and _is_llama_proc_alive(mgr):
                 app.state.llm_idle_unloaded = False
@@ -552,6 +585,11 @@ async def _idle_watchdog_loop(app: FastAPI, idle_unload_minutes: int) -> None:
 
             lock: asyncio.Lock = app.state.llm_restart_lock
             async with lock:
+                raw_locked = getattr(getattr(app.state, "cfg", None), "idle_unload_minutes", cur_after)
+                cur_locked = int(raw_locked) if raw_locked is not None else cur_after
+                if cur_locked <= 0:
+                    continue
+                idle_seconds = max(1, cur_locked) * 60.0
                 if app.state.llama_manager is not None and _is_llama_proc_alive(app.state.llama_manager):
                     app.state.llm_idle_unloaded = False
                 if (
@@ -626,10 +664,28 @@ async def _load_production_models(app: FastAPI) -> None:
         app.state.llm_lazy = lazy_llm
         tracker.set_lazy_llm(lazy_llm)
 
+        llm_needs_wait = False
         if not lazy_llm:
             app.state.loading_stage = "starting_llm"
-            tracker.set_step("starting_llm", "Starting local LLM")
-            await asyncio.to_thread(llama_mgr.start)
+            if hasattr(llama_mgr, "launch_process"):
+                tracker.set_step("starting_llm", "Launching local LLM")
+                mgr_guard = getattr(llama_mgr, "gpu_guard", None) or gpu_guard
+                orig_headroom = getattr(mgr_guard, "llama_headroom_mb", None)
+                if orig_headroom is not None:
+                    # Reserve VRAM for detector + OCR + min_free_vram_mb while launching asynchronously.
+                    mgr_guard.llama_headroom_mb = max(
+                        int(orig_headroom),
+                        int(min_free_vram_mb) + 800,
+                    )
+                try:
+                    already_healthy = await asyncio.to_thread(llama_mgr.launch_process)
+                finally:
+                    if orig_headroom is not None:
+                        mgr_guard.llama_headroom_mb = orig_headroom
+                llm_needs_wait = not bool(already_healthy)
+            else:
+                tracker.set_step("starting_llm", "Starting local LLM")
+                await asyncio.to_thread(llama_mgr.start)
             app.state.llm_idle_unloaded = False
         else:
             logger.info("Deferring local llama-server startup in %s mode (Gemini key configured)", mode)
@@ -661,6 +717,12 @@ async def _load_production_models(app: FastAPI) -> None:
                 await asyncio.to_thread(ocr.load_ja)
         except Exception as exc:
             logger.warning("Preloading Japanese OCR deferred to first request: %s", exc)
+
+        if llm_needs_wait and hasattr(llama_mgr, "wait_until_healthy"):
+            if not await asyncio.to_thread(llama_mgr.is_healthy):
+                app.state.loading_stage = "starting_llm"
+                tracker.set_step("starting_llm", "Waiting for local LLM")
+            await asyncio.to_thread(llama_mgr.wait_until_healthy)
 
         app.state.loading_stage = "initializing_pipeline"
         tracker.set_step("initializing_pipeline", "Initializing translation pipeline")
@@ -737,7 +799,13 @@ def create_app(
 ) -> FastAPI:
     """Build and configure the local Manga Live Translator FastAPI application."""
     resolved_cfg = cfg if cfg is not None else load_config()
-    resolved_memory = memory if memory is not None else ChapterMemoryStore()
+    if memory is not None:
+        resolved_memory = memory
+    elif getattr(resolved_cfg, "cache_dir", None) is not None:
+        resolved_cfg.cache_dir.mkdir(parents=True, exist_ok=True)
+        resolved_memory = ChapterMemoryStore(db_path=resolved_cfg.cache_dir / "memory.db")
+    else:
+        resolved_memory = ChapterMemoryStore()
     if cache is not None:
         resolved_cache = cache
     else:
@@ -749,7 +817,7 @@ def create_app(
         )
 
     max_image_bytes = int(getattr(resolved_cfg, "max_image_bytes", 25_000_000))
-    idle_unload_minutes = int(getattr(resolved_cfg, "idle_unload_minutes", 3))
+    idle_unload_minutes = int(getattr(resolved_cfg, "idle_unload_minutes", 12))
     extension_dir = resolved_cfg.project_root / "extension"
 
     @asynccontextmanager
@@ -762,11 +830,10 @@ def create_app(
                 _load_production_models(app_instance),
                 name="model-loader",
             )
-            if idle_unload_minutes > 0:
-                app_instance.state.watchdog_task = asyncio.create_task(
-                    _idle_watchdog_loop(app_instance, idle_unload_minutes),
-                    name="idle-watchdog",
-                )
+            app_instance.state.watchdog_task = asyncio.create_task(
+                _idle_watchdog_loop(app_instance, idle_unload_minutes),
+                name="idle-watchdog",
+            )
         elif app_instance.state.pipeline is not None:
             await app_instance.state.pipeline.start()
 
@@ -902,6 +969,8 @@ def create_app(
             has_remote=bool(health_update["has_remote"]),
             update_available=bool(health_update["update_available"]),
             translation_mode=str(getattr(live_cfg, "translation_mode", "hybrid") or "hybrid"),
+            jp_honorifics=str(getattr(live_cfg, "jp_honorifics", "keep") or "keep"),
+            idle_unload_minutes=int(getattr(live_cfg, "idle_unload_minutes", 12)),
             gemini_configured=bool(gemini_key),
             gemini_key_hint=mask_api_key(gemini_key),
             active_local_model=active_local_model,
@@ -915,6 +984,7 @@ def create_app(
         env_path = live_cfg.project_root / ".env"
         cfg_path = live_cfg.project_root / "config.json"
 
+        config_updates: dict[str, Any] = {}
         if req.translation_mode is not None:
             mode = req.translation_mode.strip().lower()
             if mode not in VALID_TRANSLATION_MODES:
@@ -922,12 +992,33 @@ def create_app(
                     status_code=422,
                     detail=f"translation_mode must be one of {VALID_TRANSLATION_MODES}",
                 )
-            await asyncio.to_thread(
-                save_config_updates,
-                {"translation_mode": mode},
-                cfg_path,
-            )
-            live_cfg.translation_mode = mode
+            config_updates["translation_mode"] = mode
+
+        if req.jp_honorifics is not None:
+            honorifics = req.jp_honorifics.strip().lower()
+            if honorifics not in VALID_JP_HONORIFICS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"jp_honorifics must be one of {VALID_JP_HONORIFICS}",
+                )
+            config_updates["jp_honorifics"] = honorifics
+
+        if req.idle_unload_minutes is not None:
+            if (
+                isinstance(req.idle_unload_minutes, bool)
+                or req.idle_unload_minutes < 0
+                or req.idle_unload_minutes > 120
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="idle_unload_minutes must be an integer between 0 and 120",
+                )
+            config_updates["idle_unload_minutes"] = int(req.idle_unload_minutes)
+
+        if config_updates:
+            await asyncio.to_thread(save_config_updates, config_updates, cfg_path)
+            for key, val in config_updates.items():
+                setattr(live_cfg, key, val)
 
         if req.clear_gemini_api_key:
             await asyncio.to_thread(save_gemini_api_key, "", env_path)
@@ -936,6 +1027,8 @@ def create_app(
 
         current_key = get_gemini_api_key(env_path=env_path)
         active_mode = str(getattr(live_cfg, "translation_mode", "hybrid") or "hybrid").strip().lower()
+        active_honorifics = str(getattr(live_cfg, "jp_honorifics", "keep") or "keep").strip().lower()
+        active_idle_unload = int(getattr(live_cfg, "idle_unload_minutes", 12))
         app.state.llm_lazy = active_mode in ("hybrid", "gemini") and bool(current_key)
         if app.state.llm_lazy:
             app.state.llm_idle_unloaded = False
@@ -946,6 +1039,8 @@ def create_app(
             translation_mode=active_mode,
             gemini_configured=bool(current_key),
             gemini_key_hint=mask_api_key(current_key),
+            jp_honorifics=active_honorifics,
+            idle_unload_minutes=active_idle_unload,
         )
 
     @app.get("/update/status", response_model=UpdateStatusResponse)
@@ -987,6 +1082,7 @@ def create_app(
             include_floating,
             series_id,
             translation_mode,
+            jp_honorifics,
         ) = await _parse_translate_request(
             request, max_image_bytes=max_image_bytes
         )
@@ -1006,6 +1102,10 @@ def create_app(
             active_pipeline.translate_image, "translation_mode"
         ):
             translate_kwargs["translation_mode"] = translation_mode
+        if jp_honorifics is not None and _accepts_kwarg(
+            active_pipeline.translate_image, "jp_honorifics"
+        ):
+            translate_kwargs["jp_honorifics"] = jp_honorifics
 
         try:
             return await active_pipeline.translate_image(**translate_kwargs)
@@ -1030,6 +1130,7 @@ def create_app(
             include_floating,
             series_id,
             translation_mode,
+            jp_honorifics,
         ) = await _parse_translate_request(
             request, max_image_bytes=max_image_bytes
         )
@@ -1057,6 +1158,10 @@ def create_app(
             active_pipeline.translate_image_stream, "translation_mode"
         ):
             stream_kwargs["translation_mode"] = translation_mode
+        if jp_honorifics is not None and _accepts_kwarg(
+            active_pipeline.translate_image_stream, "jp_honorifics"
+        ):
+            stream_kwargs["jp_honorifics"] = jp_honorifics
 
         async def _event_stream() -> AsyncIterator[bytes]:
             stream_iter = active_pipeline.translate_image_stream(**stream_kwargs)
@@ -1082,6 +1187,48 @@ def create_app(
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.post("/translate/bubble", response_model=RetranslateBubbleResponse)
+    async def translate_bubble(request: Request) -> RetranslateBubbleResponse:
+        active_pipeline: TranslationPipeline | None = app.state.pipeline
+        if active_pipeline is None or not app.state.ready:
+            _raise_not_ready_503(app)
+
+        try:
+            body = await request.json()
+            req = RetranslateBubbleRequest.model_validate(body)
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid bubble retranslation request: {exc}",
+            ) from exc
+
+        original = req.original.strip()
+        if not original:
+            raise HTTPException(status_code=400, detail="Original text must not be empty")
+
+        app.state.last_activity = time.monotonic()
+        series_id = req.series_id.strip() or None if req.series_id is not None else None
+        try:
+            translated, provider = await active_pipeline.retranslate_bubble(
+                original=original,
+                lang=req.lang,
+                chapter_id=req.chapter_id,
+                series_id=series_id,
+                glossary=req.glossary,
+                mode=req.mode,
+                jp_honorifics=req.jp_honorifics,
+                image_base64=req.image_base64,
+                bbox=req.bbox,
+            )
+        except PayloadTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid bubble retranslation input: {exc}") from exc
+        except asyncio.CancelledError as exc:
+            raise HTTPException(status_code=499, detail="Bubble retranslation cancelled") from exc
+
+        return RetranslateBubbleResponse(translated=translated, provider=provider)
 
     @app.post("/translate/cancel")
     async def translate_cancel(req: CancelRequest) -> dict[str, str]:

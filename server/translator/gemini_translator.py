@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Awaitable, Callable
 from io import BytesIO
 import json
 import logging
@@ -13,9 +14,11 @@ import time
 from typing import Any, Literal
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 logger = logging.getLogger(__name__)
+
+BubbleCallback = Callable[[int, str, bool], Awaitable[None]]
 
 GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1/interactions"
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
@@ -100,6 +103,27 @@ def _extract_box_y_bounds(box: Any) -> tuple[int, int] | None:
     return None
 
 
+def _extract_box_xyxy(box: Any) -> tuple[int, int, int, int] | None:
+    """Extract (x1, y1, x2, y2) bounds from Box, dict, or 4-element sequence."""
+    if box is None:
+        return None
+    if all(hasattr(box, attr) for attr in ("x1", "y1", "x2", "y2")):
+        return int(box.x1), int(box.y1), int(box.x2), int(box.y2)
+    if isinstance(box, dict) and all(k in box for k in ("x1", "y1", "x2", "y2")):
+        return int(box["x1"]), int(box["y1"]), int(box["x2"]), int(box["y2"])
+    if isinstance(box, (list, tuple)) and len(box) >= 4:
+        return int(box[0]), int(box[1]), int(box[2]), int(box[3])
+    return None
+
+
+def _load_badge_font(size: int = 13) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    """Load a crisp default font for Set-of-Mark corner badges across Pillow versions."""
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
 def prepare_vision_image(
     image: Image.Image,
     bubble_boxes: dict[int, Any] | None = None,
@@ -110,9 +134,11 @@ def prepare_vision_image(
     jpeg_quality: int = 78,
     tall_threshold: int = 2400,
     band_pad: int = 200,
+    annotate_boxes: bool = True,
 ) -> str:
-    """Crop tall webtoon strips to the active chunk band, resize cleanly, and base64-encode JPEG."""
+    """Crop tall webtoon strips to the active chunk band, resize cleanly, draw Set-of-Mark badges, and JPEG-encode."""
     img = image.convert("RGB") if image.mode != "RGB" else image.copy()
+    crop_y_offset = 0
 
     if img.height > tall_threshold and bubble_boxes and chunk_ids:
         y1s: list[int] = []
@@ -127,6 +153,7 @@ def prepare_vision_image(
             max_y = min(img.height, max(y2s) + band_pad)
             if max_y > min_y:
                 img = img.crop((0, min_y, img.width, max_y))
+                crop_y_offset = min_y
 
     scale = min(
         1.0,
@@ -137,6 +164,44 @@ def prepare_vision_image(
         new_w = max(1, int(round(img.width * scale)))
         new_h = max(1, int(round(img.height * scale)))
         img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    if annotate_boxes and bubble_boxes and img.width >= 4 and img.height >= 4:
+        draw = ImageDraw.Draw(img)
+        font = _load_badge_font(size=13)
+        target_ids = list(chunk_ids) if chunk_ids is not None else list(bubble_boxes.keys())
+        for cid in target_ids:
+            coords = _extract_box_xyxy(bubble_boxes.get(cid))
+            if coords is None:
+                continue
+            bx1, by1, bx2, by2 = coords
+            sx1 = int(round(bx1 * scale))
+            sy1 = int(round((by1 - crop_y_offset) * scale))
+            sx2 = int(round(bx2 * scale))
+            sy2 = int(round((by2 - crop_y_offset) * scale))
+            if sx2 < 0 or sy2 < 0 or sx1 >= img.width or sy1 >= img.height:
+                continue
+            label = str(cid)
+            tb = draw.textbbox((0, 0), label, font=font)
+            tw = max(1, tb[2] - tb[0])
+            th = max(1, tb[3] - tb[1])
+            pad_x = 5
+            pad_y = 2
+            pill_w = min(img.width - 1, max(18, tw + 2 * pad_x))
+            pill_h = min(img.height - 1, max(16, th + 2 * pad_y))
+            rx1 = max(0, min(sx1, img.width - pill_w - 1))
+            ry1 = max(0, min(sy1, img.height - pill_h - 1))
+            rx2 = min(img.width - 1, rx1 + pill_w)
+            ry2 = min(img.height - 1, ry1 + pill_h)
+            draw.rounded_rectangle(
+                [rx1, ry1, rx2, ry2],
+                radius=4,
+                fill="#E11D48",
+                outline="#FFFFFF",
+                width=2,
+            )
+            tx = rx1 + (rx2 - rx1 - tw) / 2.0 - tb[0]
+            ty = ry1 + (ry2 - ry1 - th) / 2.0 - tb[1]
+            draw.text((tx, ty), label, fill="#FFFFFF", font=font)
 
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
@@ -258,15 +323,33 @@ class GeminiVisionTranslator:
         ]
 
     @staticmethod
-    def build_system_instruction(lang: Literal["ja", "ko"]) -> str:
+    def build_system_instruction(
+        lang: Literal["ja", "ko"],
+        jp_honorifics: str = "keep",
+    ) -> str:
         """Build a concise, high-craft manga/manhwa localization prompt for Gemini Vision."""
+        honorific_mode = str(jp_honorifics or "keep").strip().lower()
+        if honorific_mode not in ("keep", "adapt"):
+            honorific_mode = "keep"
+
         if lang == "ja":
             source_label = "Japanese manga"
+            if honorific_mode == "adapt":
+                honorific_rule = (
+                    "- Adapt or remove Japanese honorific suffixes ('-san'/'-kun'/'-chan'/'-senpai'/'-sensei'/'-sama') "
+                    "into natural idiomatic English equivalents (e.g., first name alone, 'Mr./Ms.', 'Teacher', or natural tone) "
+                    "instead of keeping Japanese suffixes on names.\n"
+                )
+            else:
+                honorific_rule = (
+                    "- Preserve Japanese honorific suffixes ('-san'/'-kun'/'-chan'/'-senpai'/'-sensei'/'-sama') "
+                    "on character names when present in the Japanese text, while keeping all other words strictly English.\n"
+                )
             lang_rules = (
                 "- Supply natural omitted English subjects/objects from panel context and dialogue flow "
                 "(e.g., '好き' -> 'I like you.'/'I love you.', '俺も' -> 'Me too.').\n"
-                "- Translate idioms, slang, and honorific nuance naturally ('ｗ'/'ｗｗ' -> 'haha'/'lol', "
-                "NEVER bare 'w'; adapt or preserve '-chan'/'-kun'/'-senpai'/'-sensei' naturally).\n"
+                "- Translate idioms and slang naturally ('ｗ'/'ｗｗ' -> 'haha'/'lol', NEVER bare 'w').\n"
+                f"{honorific_rule}"
                 "- Zero Japanese Romaji (NEVER 'Chotto matte', 'Koko ja yada') and zero CJK/kana characters."
             )
         else:
@@ -285,7 +368,8 @@ class GeminiVisionTranslator:
             "- Target output language is STRICTLY English ONLY (default target language is ALWAYS English). "
             "NEVER output Spanish, French, Portuguese, Romaji, or any non-English language — "
             "even if the attached page image or source text contains Spanish or another language, ALWAYS translate it into natural English.\n"
-            "- Use the attached page image ONLY as visual context for speaker gender, facial expressions, tone, and panel flow.\n"
+            "- Use the attached page image ONLY as visual context for speaker gender, facial expressions, tone, and panel flow. "
+            "Numbered corner badges ([0], [1], ...) drawn on the image correspond to the exact bubble IDs in the JSON below—use them for exact speaker, expression, and omitted-subject matching.\n"
             "- Translate ONLY the exact numbered OCR bubble keys in the JSON below. Return the EXACT same string numeric keys — do NOT invent extra keys, merge keys, or omit keys.\n"
             "- Produce natural, fluent, idiomatic English comic lettering (concise, natural dialogue—not stiff literal translations).\n"
             f"{lang_rules}\n"
@@ -367,6 +451,339 @@ class GeminiVisionTranslator:
                 return req_task.result()
             return await client.post(GEMINI_INTERACTIONS_URL, headers=headers, json=payload)
 
+    def _parse_unary_json_body(
+        self,
+        data: Any,
+        *,
+        model: str,
+        bubbles: list[tuple[int, str]],
+        api_key: str,
+    ) -> tuple[str, dict[int, str] | None, str]:
+        """Validate a decoded unary 200 Interactions JSON body."""
+        from server.translator.translator import (
+            _parse_translation_json,
+            _sanitize_translation_candidate,
+            is_refusal,
+        )
+
+        if isinstance(data, dict) and data.get("error"):
+            err_str = _redact_secret(str(data["error"]), api_key)
+            if _is_rate_limit_error(200, err_str):
+                logger.warning("Gemini model %s returned resource_exhausted in body", model)
+                return "rate_limit", None, err_str
+            if _is_safety_error(err_str):
+                raise GeminiBlockedError(f"Gemini blocked interaction ({model}): {err_str}")
+            self._mark_model_unavailable(model)
+            return "unavailable", None, err_str
+
+        extracted_text = _extract_steps_text(data if isinstance(data, dict) else {})
+        interaction_status = str(data.get("status", "") if isinstance(data, dict) else "").lower()
+
+        if interaction_status in ("failed", "incomplete") and not extracted_text:
+            raise GeminiBlockedError(
+                f"Gemini interaction {interaction_status} with empty output ({model})"
+            )
+        if not extracted_text:
+            raise GeminiBlockedError(f"Gemini returned empty output ({model})")
+
+        parsed = _parse_translation_json(extracted_text)
+        valid: dict[int, str] = {}
+        for bid, orig_text in bubbles:
+            cand = parsed.get(bid, "").strip()
+            if not cand:
+                continue
+            sanitized, ok = _sanitize_translation_candidate(orig_text, cand)
+            if ok:
+                valid[bid] = sanitized
+
+        if not valid:
+            if is_refusal(extracted_text):
+                raise GeminiBlockedError(f"Gemini refused translation ({model})")
+            raise GeminiBlockedError(
+                f"Gemini returned 0 valid translated bubbles ({model})"
+            )
+
+        return "ok", valid, ""
+
+    def _classify_http_error(
+        self,
+        status_code: int,
+        err_text: str,
+        model: str,
+    ) -> tuple[str, str]:
+        """Classify non-200 HTTP error responses identically across unary and streaming calls."""
+        if _is_rate_limit_error(status_code, err_text):
+            logger.warning("Gemini model %s rate limited (HTTP %d)", model, status_code)
+            return "rate_limit", f"HTTP {status_code}: {err_text}"
+
+        if status_code == 400:
+            if _is_safety_error(err_text):
+                raise GeminiBlockedError(
+                    f"Gemini blocked request on safety policy (HTTP 400, {model}): {err_text}"
+                )
+            logger.warning("Gemini model %s returned HTTP 400: %s", model, err_text)
+            self._mark_model_unavailable(model)
+            return "unavailable", f"HTTP 400: {err_text}"
+
+        if status_code in (401, 403):
+            raise GeminiUnavailableError(
+                f"Gemini API authentication/permission error (HTTP {status_code})"
+            )
+
+        if status_code in (404, 500, 502, 503, 504) or status_code >= 500:
+            logger.warning("Gemini model %s unavailable (HTTP %d): %s", model, status_code, err_text)
+            self._mark_model_unavailable(model)
+            return "unavailable", f"HTTP {status_code}: {err_text}"
+
+        logger.warning("Gemini model %s unexpected HTTP %d: %s", model, status_code, err_text)
+        self._mark_model_unavailable(model)
+        return "unavailable", f"HTTP {status_code}: {err_text}"
+
+    async def _stream_interaction(
+        self,
+        payload: dict[str, Any],
+        *,
+        model: str,
+        bubbles: list[tuple[int, str]],
+        api_key: str,
+        timeout_s: float,
+        on_bubble: BubbleCallback,
+        emitted_ids: set[int],
+        cancel_event: asyncio.Event | None = None,
+    ) -> tuple[str, dict[int, str] | None, str]:
+        """Stream an interaction via SSE (?alt=sse), emitting valid bubbles live with plain JSON fallback."""
+        from server.translator.translator import (
+            _KV_FALLBACK_RE,
+            _parse_translation_json,
+            _sanitize_translation_candidate,
+            is_refusal,
+        )
+
+        if cancel_event is not None and cancel_event.is_set():
+            return "cancelled", None, ""
+
+        stream_url = f"{GEMINI_INTERACTIONS_URL}?alt=sse"
+        stream_payload = {**payload, "stream": True}
+        headers = {
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        orig_by_id = dict(bubbles)
+
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            async with client.stream(
+                "POST",
+                stream_url,
+                headers=headers,
+                json=stream_payload,
+            ) as resp:
+                if cancel_event is not None and cancel_event.is_set():
+                    return "cancelled", None, ""
+
+                status_code = resp.status_code
+                if status_code != 200:
+                    await resp.aread()
+                    err_text = _redact_secret(_extract_error_text(resp), api_key)
+                    outcome, msg = self._classify_http_error(status_code, err_text, model)
+                    return outcome, None, msg
+
+                content_type = (resp.headers.get("content-type") or "").lower()
+                if "application/json" in content_type:
+                    await resp.aread()
+                    try:
+                        data = resp.json()
+                    except Exception as exc:
+                        safe_err = _redact_secret(str(exc), api_key)
+                        self._mark_model_unavailable(model)
+                        return "unavailable", None, f"Invalid JSON from {model}: {safe_err}"
+                    outcome, valid, err_msg = self._parse_unary_json_body(
+                        data,
+                        model=model,
+                        bubbles=bubbles,
+                        api_key=api_key,
+                    )
+                    if outcome == "ok" and valid is not None:
+                        for bid, _ in bubbles:
+                            if (
+                                bid in valid
+                                and bid not in emitted_ids
+                                and (cancel_event is None or not cancel_event.is_set())
+                            ):
+                                emitted_ids.add(bid)
+                                await on_bubble(bid, valid[bid], False)
+                    return outcome, valid, err_msg
+
+                saw_sse = "text/event-stream" in content_type
+                raw_lines: list[str] = []
+                buffer = ""
+                scan_pos = 0
+                valid_stream: dict[int, str] = {}
+                stream_failed = False
+                fallback_complete_text = ""
+
+                line_iter = resp.aiter_lines().__aiter__()
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return "cancelled", None, ""
+                    if cancel_event is not None:
+                        next_task = asyncio.create_task(line_iter.__anext__())
+                        cancel_task = asyncio.create_task(cancel_event.wait())
+                        done, pending = await asyncio.wait(
+                            {next_task, cancel_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                            try:
+                                await p
+                            except (asyncio.CancelledError, StopAsyncIteration):
+                                pass
+                        if cancel_task in done:
+                            return "cancelled", None, ""
+                        try:
+                            line = next_task.result()
+                        except StopAsyncIteration:
+                            break
+                    else:
+                        try:
+                            line = await line_iter.__anext__()
+                        except StopAsyncIteration:
+                            break
+
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    if stripped.startswith("event:"):
+                        saw_sse = True
+                        continue
+                    if stripped.startswith("data:"):
+                        saw_sse = True
+                        data_str = stripped[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            ev = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+
+                        ev_type = str(ev.get("event_type") or ev.get("type") or "").lower()
+                        err_obj = ev.get("error")
+                        if err_obj is None and isinstance(ev.get("interaction"), dict):
+                            err_obj = ev["interaction"].get("error")
+                        if err_obj:
+                            err_str = _redact_secret(str(err_obj), api_key)
+                            if _is_rate_limit_error(200, err_str):
+                                logger.warning("Gemini model %s returned resource_exhausted in SSE", model)
+                                return "rate_limit", None, err_str
+                            if _is_safety_error(err_str):
+                                raise GeminiBlockedError(f"Gemini blocked interaction ({model}): {err_str}")
+                            self._mark_model_unavailable(model)
+                            return "unavailable", None, err_str
+
+                        if ev_type == "interaction.failed":
+                            stream_failed = True
+                            continue
+
+                        if ev_type in ("step.delta", "content.delta"):
+                            delta = ev.get("delta")
+                            if isinstance(delta, dict) and delta.get("type") == "text":
+                                chunk_text = delta.get("text")
+                                if chunk_text:
+                                    buffer += str(chunk_text)
+                                    for match in _KV_FALLBACK_RE.finditer(buffer, scan_pos):
+                                        scan_pos = match.end()
+                                        bid = int(match.group(1))
+                                        if bid not in orig_by_id or bid in valid_stream:
+                                            continue
+                                        raw_val = match.group(2)
+                                        try:
+                                            decoded = str(json.loads(f'"{raw_val}"')).strip()
+                                        except json.JSONDecodeError:
+                                            decoded = raw_val.strip()
+                                        sanitized, ok = _sanitize_translation_candidate(orig_by_id[bid], decoded)
+                                        if ok:
+                                            valid_stream[bid] = sanitized
+                                            if (
+                                                bid not in emitted_ids
+                                                and (cancel_event is None or not cancel_event.is_set())
+                                            ):
+                                                emitted_ids.add(bid)
+                                                await on_bubble(bid, sanitized, False)
+                        elif ev_type in ("interaction.complete", "interaction.completed"):
+                            interaction_obj = ev.get("interaction")
+                            if isinstance(interaction_obj, dict):
+                                st = str(interaction_obj.get("status", "")).lower()
+                                if st in ("failed", "incomplete"):
+                                    stream_failed = True
+                                if not buffer.strip():
+                                    fallback_complete_text = _extract_steps_text(interaction_obj)
+                    elif not saw_sse:
+                        raw_lines.append(line)
+
+                if cancel_event is not None and cancel_event.is_set():
+                    return "cancelled", None, ""
+
+                if not saw_sse and raw_lines:
+                    try:
+                        data = json.loads("\n".join(raw_lines))
+                    except Exception as exc:
+                        safe_err = _redact_secret(str(exc), api_key)
+                        self._mark_model_unavailable(model)
+                        return "unavailable", None, f"Invalid JSON from {model}: {safe_err}"
+                    outcome, valid, err_msg = self._parse_unary_json_body(
+                        data,
+                        model=model,
+                        bubbles=bubbles,
+                        api_key=api_key,
+                    )
+                    if outcome == "ok" and valid is not None:
+                        for bid, _ in bubbles:
+                            if (
+                                bid in valid
+                                and bid not in emitted_ids
+                                and (cancel_event is None or not cancel_event.is_set())
+                            ):
+                                emitted_ids.add(bid)
+                                await on_bubble(bid, valid[bid], False)
+                    return outcome, valid, err_msg
+
+                if not buffer.strip() and fallback_complete_text:
+                    buffer = fallback_complete_text
+
+                if stream_failed and not buffer.strip():
+                    raise GeminiBlockedError(f"Gemini interaction failed with empty output ({model})")
+                if not buffer.strip():
+                    raise GeminiBlockedError(f"Gemini returned empty output ({model})")
+
+                parsed = _parse_translation_json(buffer)
+                for bid, orig_text in bubbles:
+                    if bid in valid_stream:
+                        continue
+                    cand = parsed.get(bid, "").strip()
+                    if not cand:
+                        continue
+                    sanitized, ok = _sanitize_translation_candidate(orig_text, cand)
+                    if ok:
+                        valid_stream[bid] = sanitized
+                        if (
+                            bid not in emitted_ids
+                            and (cancel_event is None or not cancel_event.is_set())
+                        ):
+                            emitted_ids.add(bid)
+                            await on_bubble(bid, sanitized, False)
+
+                if not valid_stream:
+                    if is_refusal(buffer):
+                        raise GeminiBlockedError(f"Gemini refused translation ({model})")
+                    raise GeminiBlockedError(
+                        f"Gemini returned 0 valid translated bubbles ({model})"
+                    )
+
+                return "ok", valid_stream, ""
+
     async def translate_chunk(
         self,
         bubbles: list[tuple[int, str]],
@@ -381,6 +798,8 @@ class GeminiVisionTranslator:
         bubble_boxes: dict[int, Any] | None = None,
         use_vision: bool | None = None,
         cancel_event: asyncio.Event | None = None,
+        jp_honorifics: str = "keep",
+        on_bubble: BubbleCallback | None = None,
     ) -> tuple[dict[int, str], str]:
         """Translate a chunk of bubbles via GA Gemini v1 Interactions API.
 
@@ -393,12 +812,6 @@ class GeminiVisionTranslator:
         api_key = self.get_api_key()
         if not api_key:
             raise GeminiUnavailableError("Gemini API key is not configured")
-
-        from server.translator.translator import (
-            _parse_translation_json,
-            _sanitize_translation_candidate,
-            is_refusal,
-        )
 
         candidate_models = self._active_models()
         if not candidate_models:
@@ -435,13 +848,15 @@ class GeminiVisionTranslator:
         )
         content_parts.append({"type": "text", "text": user_prompt})
 
-        system_instruction = self.build_system_instruction(lang)
+        system_instruction = self.build_system_instruction(lang, jp_honorifics=jp_honorifics)
         max_output_tokens = _compute_max_output_tokens(len(bubbles))
         timeout_s = self._get_timeout_s()
+        use_stream = on_bubble is not None and bool(getattr(self.cfg, "gemini_stream", True))
 
         rate_limited_count = 0
         unavailable_count = 0
         last_error = ""
+        emitted_ids: set[int] = set()
 
         for model in candidate_models:
             if cancel_event is not None and cancel_event.is_set():
@@ -463,6 +878,39 @@ class GeminiVisionTranslator:
                     }
                 ],
             }
+
+            if use_stream and on_bubble is not None:
+                try:
+                    outcome, valid, err_msg = await self._stream_interaction(
+                        payload,
+                        model=model,
+                        bubbles=bubbles,
+                        api_key=api_key,
+                        timeout_s=timeout_s,
+                        on_bubble=on_bubble,
+                        emitted_ids=emitted_ids,
+                        cancel_event=cancel_event,
+                    )
+                except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
+                    safe_err = _redact_secret(str(exc), api_key)
+                    logger.warning("Gemini model %s stream network/timeout error: %s", model, safe_err)
+                    self._mark_model_unavailable(model)
+                    unavailable_count += 1
+                    last_error = safe_err
+                    continue
+
+                if outcome == "cancelled":
+                    return {}, ""
+                if outcome == "ok" and valid is not None:
+                    self.last_model = model
+                    return valid, model
+                if outcome == "rate_limit":
+                    rate_limited_count += 1
+                    last_error = err_msg
+                    continue
+                unavailable_count += 1
+                last_error = err_msg
+                continue
 
             try:
                 resp = await self._post_interaction(
@@ -493,84 +941,40 @@ class GeminiVisionTranslator:
                     last_error = f"Invalid JSON from {model}: {safe_err}"
                     continue
 
-                if isinstance(data, dict) and data.get("error"):
-                    err_str = _redact_secret(str(data["error"]), api_key)
-                    if _is_rate_limit_error(200, err_str):
-                        logger.warning("Gemini model %s returned resource_exhausted in body", model)
-                        rate_limited_count += 1
-                        last_error = err_str
-                        continue
-                    if _is_safety_error(err_str):
-                        raise GeminiBlockedError(f"Gemini blocked interaction ({model}): {err_str}")
-                    self._mark_model_unavailable(model)
-                    unavailable_count += 1
-                    last_error = err_str
+                outcome, valid, err_msg = self._parse_unary_json_body(
+                    data,
+                    model=model,
+                    bubbles=bubbles,
+                    api_key=api_key,
+                )
+                if outcome == "ok" and valid is not None:
+                    if on_bubble is not None:
+                        for bid, _ in bubbles:
+                            if (
+                                bid in valid
+                                and bid not in emitted_ids
+                                and (cancel_event is None or not cancel_event.is_set())
+                            ):
+                                emitted_ids.add(bid)
+                                await on_bubble(bid, valid[bid], False)
+                    self.last_model = model
+                    return valid, model
+                if outcome == "rate_limit":
+                    rate_limited_count += 1
+                    last_error = err_msg
                     continue
-
-                extracted_text = _extract_steps_text(data if isinstance(data, dict) else {})
-                interaction_status = str(data.get("status", "") if isinstance(data, dict) else "").lower()
-
-                if interaction_status in ("failed", "incomplete") and not extracted_text:
-                    raise GeminiBlockedError(
-                        f"Gemini interaction {interaction_status} with empty output ({model})"
-                    )
-                if not extracted_text:
-                    raise GeminiBlockedError(f"Gemini returned empty output ({model})")
-
-                parsed = _parse_translation_json(extracted_text)
-                valid: dict[int, str] = {}
-                for bid, orig_text in bubbles:
-                    cand = parsed.get(bid, "").strip()
-                    if not cand:
-                        continue
-                    sanitized, ok = _sanitize_translation_candidate(orig_text, cand)
-                    if ok:
-                        valid[bid] = sanitized
-
-                if not valid:
-                    if is_refusal(extracted_text):
-                        raise GeminiBlockedError(f"Gemini refused translation ({model})")
-                    raise GeminiBlockedError(
-                        f"Gemini returned 0 valid translated bubbles ({model})"
-                    )
-
-                self.last_model = model
-                return valid, model
+                unavailable_count += 1
+                last_error = err_msg
+                continue
 
             err_text = _redact_secret(_extract_error_text(resp), api_key)
-            if _is_rate_limit_error(status_code, err_text):
-                logger.warning("Gemini model %s rate limited (HTTP %d)", model, status_code)
+            outcome, msg = self._classify_http_error(status_code, err_text, model)
+            if outcome == "rate_limit":
                 rate_limited_count += 1
-                last_error = f"HTTP {status_code}: {err_text}"
+                last_error = msg
                 continue
-
-            if status_code == 400:
-                if _is_safety_error(err_text):
-                    raise GeminiBlockedError(
-                        f"Gemini blocked request on safety policy (HTTP 400, {model}): {err_text}"
-                    )
-                logger.warning("Gemini model %s returned HTTP 400: %s", model, err_text)
-                self._mark_model_unavailable(model)
-                unavailable_count += 1
-                last_error = f"HTTP 400: {err_text}"
-                continue
-
-            if status_code in (401, 403):
-                raise GeminiUnavailableError(
-                    f"Gemini API authentication/permission error (HTTP {status_code})"
-                )
-
-            if status_code in (404, 500, 502, 503, 504) or status_code >= 500:
-                logger.warning("Gemini model %s unavailable (HTTP %d): %s", model, status_code, err_text)
-                self._mark_model_unavailable(model)
-                unavailable_count += 1
-                last_error = f"HTTP {status_code}: {err_text}"
-                continue
-
-            logger.warning("Gemini model %s unexpected HTTP %d: %s", model, status_code, err_text)
-            self._mark_model_unavailable(model)
             unavailable_count += 1
-            last_error = f"HTTP {status_code}: {err_text}"
+            last_error = msg
 
         if rate_limited_count > 0 and unavailable_count == 0:
             raise GeminiRateLimitError(

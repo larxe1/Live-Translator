@@ -1173,6 +1173,10 @@ test("12. MAX_LOOKAHEAD is 1, preloadWholeChapter defaults to false, and offscre
   for (let i = 0; i <= 4; i += 1) {
     const img = doc.createElement("img");
     img.src = `https://cdn.example.org/page-${i}.jpg`;
+    img.width = 800;
+    img.height = 1800;
+    img.naturalWidth = 800;
+    img.naturalHeight = 1800;
     doc.body.appendChild(img);
     pages.push(img);
   }
@@ -2132,11 +2136,13 @@ test("21. popup pre-renders cached lastHealthSnapshot with zero flicker before G
   makePopupEl("loadingProgressBar", { hidden: true });
   makePopupEl("loadingProgressFill", { style: { width: "0%" } });
   makePopupEl("gpuGuardNotice", { hidden: true });
-  makePopupEl("versionBadge", { textContent: "v1.4.0" });
+  makePopupEl("versionBadge", { textContent: "v1.5.0" });
   makePopupEl("siteHost");
   makePopupEl("siteToggle");
   makePopupEl("floatingToggle");
   makePopupEl("preloadToggle");
+  makePopupEl("jpHonorificsSelect", { value: "keep" });
+  makePopupEl("idleUnloadSelect", { value: "12" });
   makePopupEl("engineModeSelect", { value: "hybrid" });
   makePopupEl("geminiKeyInput");
   makePopupEl("saveGeminiKeyBtn");
@@ -2197,7 +2203,7 @@ test("21. popup pre-renders cached lastHealthSnapshot with zero flicker before G
         async sendMessage() {},
       },
       runtime: {
-        getManifest: () => ({ version: "1.4.0" }),
+        getManifest: () => ({ version: "1.5.0" }),
         sendMessage(msg) {
           if (msg.type === "GET_HEALTH") {
             return new Promise((r) => {
@@ -2205,7 +2211,7 @@ test("21. popup pre-renders cached lastHealthSnapshot with zero flicker before G
             });
           }
           if (msg.type === "GET_UPDATE_STATUS") {
-            return Promise.resolve({ ok: true, localVersion: "1.4.0", autoUpdateEnabled: true, data: { has_remote: false } });
+            return Promise.resolve({ ok: true, localVersion: "1.5.0", autoUpdateEnabled: true, data: { has_remote: false } });
           }
           return Promise.resolve({ ok: true });
         },
@@ -2231,7 +2237,7 @@ test("21. popup pre-renders cached lastHealthSnapshot with zero flicker before G
   sandbox.globalThis = sandbox;
 
   const popupSrc = fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8");
-  assert.match(popupSrc, /return chrome\.runtime\?\.getManifest\?\.\(\)\?\.version \|\| "1\.4\.0"/);
+  assert.match(popupSrc, /return chrome\.runtime\?\.getManifest\?\.\(\)\?\.version \|\| "1\.5\.0"/);
   vm.runInNewContext(popupSrc, sandbox, { filename: "extension/popup.js" });
 
   // Wait for storage.get() microtasks to run, while GET_HEALTH is STILL unresolved
@@ -2242,7 +2248,7 @@ test("21. popup pre-renders cached lastHealthSnapshot with zero flicker before G
   assert.equal(elements.get("statusVram").textContent, "1100/8192 MB · 48°C");
   assert.equal(elements.get("startEngineBtn").hidden, true);
   assert.equal(elements.get("shutdownBtn").hidden, false);
-  assert.equal(elements.get("versionBadge").textContent, "v1.4.0");
+  assert.equal(elements.get("versionBadge").textContent, "v1.5.0");
 
   // Resolve live GET_HEALTH and verify lastHealthSnapshot is refreshed in storage
   resolveHealth({
@@ -2476,6 +2482,8 @@ test("23. popup treats ready:true + loading_stage:'restarting_llm' as loading, s
     "siteToggle",
     "floatingToggle",
     "preloadToggle",
+    "jpHonorificsSelect",
+    "idleUnloadSelect",
     "engineModeSelect",
     "geminiKeyInput",
     "saveGeminiKeyBtn",
@@ -2525,7 +2533,7 @@ test("23. popup treats ready:true + loading_stage:'restarting_llm' as loading, s
         async sendMessage() {},
       },
       runtime: {
-        getManifest: () => ({ version: "1.4.0" }),
+        getManifest: () => ({ version: "1.5.0" }),
         async sendMessage(msg) {
           if (msg.type === "GET_HEALTH") {
             healthCalls += 1;
@@ -2555,7 +2563,7 @@ test("23. popup treats ready:true + loading_stage:'restarting_llm' as loading, s
             };
           }
           if (msg.type === "GET_UPDATE_STATUS") {
-            return { ok: true, localVersion: "1.4.0", autoUpdateEnabled: true, data: { has_remote: false } };
+            return { ok: true, localVersion: "1.5.0", autoUpdateEnabled: true, data: { has_remote: false } };
           }
           return { ok: true };
         },
@@ -2597,4 +2605,494 @@ test("23. popup treats ready:true + loading_stage:'restarting_llm' as loading, s
   assert.equal(elements.get("statusDot").className, "status-dot ready");
   assert.equal(elements.get("statusText").textContent, "Local · Shisa JP");
   assert.equal(elements.get("loadingProgressBar").hidden, true);
+});
+
+test("24. background RETRANSLATE_BUBBLE proxies /translate/bubble and content tooltip retranslate updates bubble + pageCache", async () => {
+  const seenBubbleReqs = [];
+  const fetchedImages = [];
+  const sb = loadBackgroundSandbox({
+    fetchImpl: async (url, opts = {}) => {
+      if (url.includes("cdn.example.org/retrans.jpg")) {
+        fetchedImages.push(url);
+        return {
+          ok: true,
+          status: 200,
+          async arrayBuffer() {
+            return Uint8Array.from([1, 2, 3, 4]).buffer;
+          },
+        };
+      }
+      if (url.endsWith("/translate/bubble")) {
+        const body = JSON.parse(opts.body);
+        seenBubbleReqs.push(body);
+        if (body.mode === "local_uncensored") {
+          return {
+            ok: true,
+            status: 200,
+            async text() {
+              return JSON.stringify({
+                translated: "Damn you, stop it!",
+                provider: "local:uncensored",
+              });
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              translated: "Hey, stop that!",
+              provider: "gemini",
+            });
+          },
+        };
+      }
+      if (url.endsWith("/health")) {
+        return { ok: true, status: 200, async text() { return JSON.stringify({ ready: true }); } };
+      }
+      return { ok: false, status: 404, async text() { return "{}"; } };
+    },
+  });
+
+  // 1) Empty original returns ok:false cleanly
+  const emptyRes = await sb.sendMessage({ type: "RETRANSLATE_BUBBLE", original: "  " });
+  assert.equal(emptyRes.ok, false);
+  assert.match(emptyRes.error, /Missing original/);
+
+  // 2) Background fetches imageUrl -> image_base64 and normalizes array bbox -> object
+  const bgRes = await sb.sendMessage({
+    type: "RETRANSLATE_BUBBLE",
+    original: "やめろ！",
+    lang: "ja",
+    chapterId: "ch1",
+    seriesId: "series-1",
+    glossary: { "太郎": "Taro" },
+    mode: "local_uncensored",
+    jpHonorifics: "adapt",
+    imageUrl: "https://cdn.example.org/retrans.jpg",
+    referer: "https://mangadex.org/chapter/1",
+    bbox: [10, 20, 110, 180],
+  });
+  assert.equal(bgRes.ok, true);
+  assert.deepEqual(bgRes.data, {
+    translated: "Damn you, stop it!",
+    provider: "local:uncensored",
+  });
+  assert.deepEqual(fetchedImages, ["https://cdn.example.org/retrans.jpg"]);
+  assert.equal(seenBubbleReqs.length, 1);
+  assert.equal(seenBubbleReqs[0].jp_honorifics, "adapt");
+  assert.equal(seenBubbleReqs[0].mode, "local_uncensored");
+  assert.equal(seenBubbleReqs[0].image_base64, Buffer.from([1, 2, 3, 4]).toString("base64"));
+  assert.deepEqual(seenBubbleReqs[0].bbox, { x1: 10, y1: 20, x2: 110, y2: 180 });
+
+  // 3) Full content.js -> overlay.js tooltip click -> RETRANSLATE_BUBBLE -> updates bubble + pageCache
+  const { doc, win } = createMinimalDom("https://mangadex.org/manga/demo/chapter-5");
+  win.innerWidth = 1280;
+  win.innerHeight = 900;
+  // Enhance mock document querySelectorAll/querySelector with class selector support for overlay.js
+  const origCreateElement = doc.createElement;
+  doc.createElement = (tag) => {
+    const el = origCreateElement(tag);
+    const set = new Set();
+    el.classList = {
+      add(...names) { for (const n of names) set.add(n); el.className = [...set].join(" "); },
+      remove(...names) { for (const n of names) set.delete(n); el.className = [...set].join(" "); },
+      toggle(n, f) { const next = f !== undefined ? Boolean(f) : !set.has(n); if (next) set.add(n); else set.delete(n); el.className = [...set].join(" "); return next; },
+      contains(n) { return set.has(n); },
+    };
+    let cls = "";
+    Object.defineProperty(el, "className", {
+      get() { return cls; },
+      set(v) {
+        cls = String(v || "");
+        set.clear();
+        for (const p of cls.split(/\s+/).filter(Boolean)) set.add(p);
+      },
+    });
+    el.querySelectorAll = (sel) => {
+      const sels = sel.split(",").map((s) => s.trim());
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children || []) {
+          if (sels.some((s) => (s.startsWith(".") ? c.classList?.contains(s.slice(1)) : c.tagName === s.toUpperCase()))) {
+            out.push(c);
+          }
+          walk(c);
+        }
+      };
+      walk(el);
+      return out;
+    };
+    el.querySelector = (sel) => el.querySelectorAll(sel)[0] || null;
+    return el;
+  };
+  doc.body = doc.createElement("body");
+  doc.documentElement = doc.createElement("html");
+  doc.documentElement.appendChild(doc.body);
+  doc.querySelectorAll = (sel) => doc.body.querySelectorAll(sel);
+  doc.querySelector = (sel) => doc.body.querySelector(sel);
+
+  const img = doc.createElement("img");
+  img.src = "https://cdn.example.org/retrans.jpg";
+  doc.body.appendChild(img);
+
+  const controller = content.createPageController({
+    document: doc,
+    window: win,
+    hostname: "mangadex.org",
+    storage: {
+      async get() {
+        return {
+          enabledDomains: { "mangadex.org": true },
+          langMode: "ja",
+          jpHonorifics: "keep",
+          glossary: {},
+        };
+      },
+    },
+    sendMessage: (msg) => sb.sendMessage(msg, { tab: { url: win.location.href } }),
+    connectPort: () => {
+      const listeners = [];
+      return {
+        onMessage: { addListener(fn) { listeners.push(fn); } },
+        onDisconnect: { addListener() {} },
+        disconnect() {},
+        postMessage(msg) {
+          if (msg.type !== "START") return;
+          setTimeout(() => {
+            for (const fn of listeners) {
+              fn({
+                type: "meta",
+                lang: "ja",
+                width: 800,
+                height: 1200,
+                bubbles: [{ id: 0, bbox: [50, 50, 220, 220], safe_box: [60, 60, 210, 210], original: "やめろ！" }],
+              });
+              fn({ type: "bubble", id: 0, translated: "Initial line", final: true });
+              fn({
+                type: "done",
+                response: {
+                  lang: "ja",
+                  width: 800,
+                  height: 1200,
+                  bubbles: [{ id: 0, bbox: [50, 50, 220, 220], safe_box: [60, 60, 210, 210], original: "やめろ！", translated: "Initial line" }],
+                },
+              });
+            }
+          }, 2);
+        },
+      };
+    },
+    overlayApi: overlay,
+    MutationObserver: null,
+    IntersectionObserver: null,
+  });
+
+  await controller.init();
+  await new Promise((r) => setTimeout(r, 25));
+
+  const hitEl = doc.querySelector(".mlt-bubble-hit");
+  assert.ok(hitEl);
+  hitEl.getBoundingClientRect = () => ({ left: 200, top: 200, width: 100, height: 100 });
+  hitEl.dispatchEvent({ type: "mouseenter" });
+
+  const portal = doc.querySelector(".mlt-tooltip-portal");
+  const localBtn = portal.querySelectorAll("button").find((b) => b.dataset.action === "retranslate-local");
+  localBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(doc.querySelector(".mlt-bubble-text").textContent, "Damn you, stop it!");
+
+  // Verify in-memory pageCache was updated too (re-translating from cache renders updated text without calling stream)
+  await controller.translateElement(img, 0, false);
+  assert.equal(doc.querySelector(".mlt-bubble-text").textContent, "Damn you, stop it!");
+  controller.teardown();
+});
+
+test("25. jpHonorifics is forwarded from storage -> content.js -> background /translate & /translate/stream and retranslates on change", async () => {
+  const seenBodies = [];
+  const sb = loadBackgroundSandbox({
+    fetchImpl: async (url, opts = {}) => {
+      if (url.endsWith("/translate/stream") || url.endsWith("/translate")) {
+        seenBodies.push({ url, body: JSON.parse(opts.body) });
+        if (url.endsWith("/translate/stream")) {
+          return {
+            ok: true,
+            status: 200,
+            async text() {
+              return JSON.stringify({ type: "done", response: { lang: "ja", width: 800, height: 1200, bubbles: [] } }) + "\n";
+            },
+          };
+        }
+        return { ok: true, status: 200, async text() { return JSON.stringify({ lang: "ja", width: 800, height: 1200, bubbles: [] }); } };
+      }
+      if (url.endsWith("/health")) {
+        return { ok: true, status: 200, async text() { return JSON.stringify({ ready: true }); } };
+      }
+      return { ok: false, status: 404, async text() { return "{}"; } };
+    },
+  });
+
+  const { doc, win } = createMinimalDom("https://mangadex.org/manga/test/ch-1");
+  win.innerWidth = 1280;
+  win.innerHeight = 900;
+  const img = doc.createElement("img");
+  img.src = "data:image/png;base64,AAAA";
+  doc.body.appendChild(img);
+
+  let usePort = true;
+  const controller = content.createPageController({
+    document: doc,
+    window: win,
+    hostname: "mangadex.org",
+    storage: {
+      async get() {
+        return {
+          enabledDomains: { "mangadex.org": true },
+          langMode: "ja",
+          jpHonorifics: "keep",
+          glossary: {},
+        };
+      },
+    },
+    sendMessage: (msg) => sb.sendMessage(msg),
+    connectPort: (name) => (usePort ? sb.connectPort(name).clientPort : null),
+    overlayApi: overlay,
+    MutationObserver: null,
+    IntersectionObserver: null,
+  });
+
+  await controller.init();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(seenBodies.length, 1);
+  assert.equal(seenBodies[0].body.jp_honorifics, "keep");
+
+  // Switching jpHonorifics to "adapt" invalidates cache and forwards "adapt" on TRANSLATE_IMAGE fallback
+  usePort = false;
+  controller.handleStorageChanges({
+    jpHonorifics: { oldValue: "keep", newValue: "adapt" },
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(seenBodies.length, 2);
+  assert.equal(seenBodies[1].body.jp_honorifics, "adapt");
+  controller.teardown();
+});
+
+test("26. smart manga lookahead queues MAX_LOOKAHEAD_MANGA=2 for standard pages (<1.8 aspect) and 1 for tall webtoon strips", async () => {
+  assert.equal(content.MAX_LOOKAHEAD, 1);
+  assert.equal(content.MAX_LOOKAHEAD_MANGA, 2);
+
+  const runLookaheadCase = async (w, h) => {
+    const { doc, win } = createMinimalDom("https://mangadex.org/chapter/10");
+    const pages = [];
+    for (let i = 0; i < 5; i += 1) {
+      const img = doc.createElement("img");
+      img.src = `https://cdn.example.org/m-${i}.jpg`;
+      img.width = w;
+      img.height = h;
+      img.naturalWidth = w;
+      img.naturalHeight = h;
+      doc.body.appendChild(img);
+      pages.push(img);
+    }
+    const calls = [];
+    const controller = content.createPageController({
+      document: doc,
+      window: win,
+      hostname: "mangadex.org",
+      storage: {
+        async get() {
+          return { enabledDomains: { "mangadex.org": true }, langMode: "ja", glossary: {} };
+        },
+      },
+      sendMessage: async (msg) => {
+        if (msg.type === "TRANSLATE_IMAGE") {
+          calls.push({ file: msg.imageUrl.split("/").pop(), priority: msg.priority });
+          return { ok: true, data: { lang: "ja", width: w, height: h, bubbles: [] } };
+        }
+        return { ok: true };
+      },
+      overlayApi: overlay,
+      MutationObserver: null,
+      IntersectionObserver: null,
+    });
+    await controller.init();
+    controller.setVisibility(pages[0], true);
+    await controller.refreshVisibleAndLookahead();
+    controller.teardown();
+    return calls;
+  };
+
+  // Standard manga page (800 x 1150, ratio 1.4375 < 1.8) -> 1 visible + 2 lookahead
+  const mangaCalls = await runLookaheadCase(800, 1150);
+  assert.deepEqual(mangaCalls, [
+    { file: "m-0.jpg", priority: 0 },
+    { file: "m-1.jpg", priority: 1 },
+    { file: "m-2.jpg", priority: 1 },
+  ]);
+
+  // Tall webtoon strip (800 x 2000, ratio 2.5 >= 1.8) -> 1 visible + 1 lookahead
+  const webtoonCalls = await runLookaheadCase(800, 2000);
+  assert.deepEqual(webtoonCalls, [
+    { file: "m-0.jpg", priority: 0 },
+    { file: "m-1.jpg", priority: 1 },
+  ]);
+});
+
+test("27. popup controls #jpHonorificsSelect and #idleUnloadSelect hydrate from /health and persist via SAVE_SETTINGS", async () => {
+  const popupHtml = fs.readFileSync(path.join(EXT_DIR, "popup.html"), "utf8");
+  assert.match(popupHtml, /id="jpHonorificsSelect"/);
+  assert.match(popupHtml, /<option value="keep"/);
+  assert.match(popupHtml, /<option value="adapt"/);
+  assert.match(popupHtml, /id="idleUnloadSelect"/);
+  for (const val of ["3", "12", "30", "0"]) {
+    assert.match(popupHtml, new RegExp(`id="idleUnloadSelect"[\\s\\S]*<option value="${val}"`));
+  }
+
+  // applyHealthUI hydrates both controls from /health
+  const dom = {
+    statusDot: { className: "" },
+    statusText: { textContent: "" },
+    statusVram: { textContent: "" },
+    gpuGuardNotice: { hidden: true, textContent: "", title: "", className: "gpu-guard-notice" },
+    engineModeSelect: { value: "hybrid" },
+    geminiKeyStatus: { textContent: "", className: "key-status" },
+    jpHonorificsSelect: { value: "keep" },
+    idleUnloadSelect: { value: "12" },
+  };
+  popup.applyHealthUI(
+    {
+      ready: true,
+      translation_mode: "hybrid",
+      jp_honorifics: "adapt",
+      idle_unload_minutes: 30,
+    },
+    dom
+  );
+  assert.equal(dom.jpHonorificsSelect.value, "adapt");
+  assert.equal(dom.idleUnloadSelect.value, "30");
+
+  // Full popup.js VM test: changing #jpHonorificsSelect and #idleUnloadSelect updates storage + posts SAVE_SETTINGS -> /settings
+  const savedSettingsBodies = [];
+  const sb = loadBackgroundSandbox({
+    fetchImpl: async (url, opts = {}) => {
+      if (url.endsWith("/settings")) {
+        const body = JSON.parse(opts.body);
+        savedSettingsBodies.push(body);
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              ok: true,
+              translation_mode: "hybrid",
+              jp_honorifics: body.jp_honorifics || "keep",
+              idle_unload_minutes: body.idle_unload_minutes ?? 12,
+            });
+          },
+        };
+      }
+      if (url.endsWith("/health")) {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              ready: true,
+              translation_mode: "hybrid",
+              jp_honorifics: "keep",
+              idle_unload_minutes: 12,
+            });
+          },
+        };
+      }
+      return { ok: false, status: 404, async text() { return "{}"; } };
+    },
+  });
+
+  const elements = new Map();
+  const makePopupEl = (id, init = {}) => {
+    const listeners = new Map();
+    const el = {
+      id,
+      className: "",
+      textContent: "",
+      value: "",
+      title: "",
+      hidden: false,
+      checked: false,
+      disabled: false,
+      style: {},
+      dataset: {},
+      children: [],
+      classList: { toggle() {}, add() {}, remove() {} },
+      addEventListener(t, fn) {
+        if (!listeners.has(t)) listeners.set(t, []);
+        listeners.get(t).push(fn);
+      },
+      async dispatchAsync(t) {
+        for (const fn of listeners.get(t) || []) await fn({ type: t });
+      },
+      appendChild(c) {
+        el.children.push(c);
+        return c;
+      },
+      ...init,
+    };
+    elements.set(id, el);
+    return el;
+  };
+
+  for (const id of [
+    "statusDot", "statusText", "statusVram", "loadingProgressBar", "loadingProgressFill",
+    "gpuGuardNotice", "versionBadge", "siteHost", "siteToggle", "floatingToggle",
+    "preloadToggle", "jpHonorificsSelect", "idleUnloadSelect", "engineModeSelect",
+    "geminiKeyInput", "saveGeminiKeyBtn", "clearGeminiKeyBtn", "geminiKeyStatus",
+    "glossaryLookupForm", "glossaryLookupInput", "glossaryLookupBtn", "glossaryClearBtn",
+    "glossaryForm", "glossaryOrig", "glossaryEng", "glossaryList", "clearMemoryBtn",
+    "openTestBtn", "shutdownBtn", "startEngineBtn", "autoUpdateToggle", "updateStatusText",
+    "checkUpdatesBtn", "installUpdateBtn", "serverUrlInput", "saveServerUrlBtn", "feedback",
+  ]) {
+    makePopupEl(id);
+  }
+  elements.get("jpHonorificsSelect").value = "keep";
+  elements.get("idleUnloadSelect").value = "12";
+
+  const popupStorage = createMockStorage({ enabledDomains: {}, langMode: "auto" });
+  const popupSandbox = {
+    document: {
+      activeElement: null,
+      getElementById: (id) => elements.get(id) || null,
+      querySelectorAll: () => [],
+      createElement: (tag) => makePopupEl(`dyn-${tag}-${Math.random()}`),
+    },
+    window: { addEventListener() {} },
+    chrome: {
+      storage: { local: popupStorage },
+      tabs: { async query() { return [{ id: 1, url: "https://mangadex.org/chapter/1" }]; }, async sendMessage() {} },
+      runtime: {
+        getManifest: () => ({ version: "1.5.0" }),
+        sendMessage: (msg) => sb.sendMessage(msg),
+      },
+    },
+    URL, Date, Math, JSON, String, Number, Boolean, Array, Object, Set, Map, Promise, Error,
+    setTimeout, clearTimeout, console,
+  };
+  popupSandbox.globalThis = popupSandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8"), popupSandbox);
+  await new Promise((r) => setTimeout(r, 20));
+
+  elements.get("jpHonorificsSelect").value = "adapt";
+  await elements.get("jpHonorificsSelect").dispatchAsync("change");
+  assert.equal(popupStorage._data.jpHonorifics, "adapt");
+
+  elements.get("idleUnloadSelect").value = "0";
+  await elements.get("idleUnloadSelect").dispatchAsync("change");
+  assert.equal(popupStorage._data.idleUnloadMinutes, 0);
+
+  assert.deepEqual(savedSettingsBodies, [
+    { jp_honorifics: "adapt" },
+    { idle_unload_minutes: 0 },
+  ]);
 });

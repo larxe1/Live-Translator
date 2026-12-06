@@ -299,14 +299,17 @@ class LlamaServerManager:
         except (httpx.HTTPError, OSError):
             return False
 
-    def start(
+    def launch_process(
         self,
-        timeout_s: float = 90.0,
         model_filename: str | None = None,
         repo_id: str | None = None,
         role: str | None = None,
-    ) -> None:
-        """Start llama-server.exe and block until /health returns 200 or timeout expires."""
+    ) -> bool:
+        """Resolve model/exe and spawn llama-server.exe without waiting for /health.
+
+        Returns True if a matching llama-server process is already healthy,
+        or False if a new process was spawned.
+        """
         del repo_id  # Reserved for caller clarity / download symmetry.
         with self._lock:
             model_path = self.resolve_model_path(model_filename=model_filename)
@@ -321,7 +324,7 @@ class LlamaServerManager:
                     self.active_model_filename = model_path.name
                     if not self.active_model_role or role is not None:
                         self.active_model_role = resolved_role
-                    return
+                    return True
                 self.stop()
 
             self.model_name = model_path.name
@@ -344,24 +347,32 @@ class LlamaServerManager:
                 stderr=subprocess.STDOUT,
                 creationflags=creationflags,
             )
+            return False
 
+    def wait_until_healthy(self, timeout_s: float = 90.0) -> None:
+        """Poll /health and child exit code until llama-server is ready or fails."""
+        with self._lock:
+            cache_dir = self.cfg.cache_dir or (self.cfg.project_root / "cache")
+            log_path = cache_dir / "llama-server.log"
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
-                exit_code = self._process.poll()
-                if exit_code is not None:
-                    self._close_log_file()
-                    tail = ""
-                    try:
-                        raw = log_path.read_text(encoding="utf-8", errors="replace")
-                        tail = raw[-1000:].strip()
-                    except OSError:
-                        pass
-                    self._process = None
-                    self.active_model_filename = ""
-                    self.active_model_role = ""
-                    raise RuntimeError(
-                        f"llama-server exited early with code {exit_code}. Log tail:\n{tail}"
-                    )
+                proc = self._process
+                if proc is not None:
+                    exit_code = proc.poll()
+                    if exit_code is not None:
+                        self._close_log_file()
+                        tail = ""
+                        try:
+                            raw = log_path.read_text(encoding="utf-8", errors="replace")
+                            tail = raw[-1000:].strip()
+                        except OSError:
+                            pass
+                        self._process = None
+                        self.active_model_filename = ""
+                        self.active_model_role = ""
+                        raise RuntimeError(
+                            f"llama-server exited early with code {exit_code}. Log tail:\n{tail}"
+                        )
                 if self.is_healthy():
                     return
                 time.sleep(0.5)
@@ -370,6 +381,22 @@ class LlamaServerManager:
             raise TimeoutError(
                 f"llama-server did not become healthy at {self.base_url}/health within {timeout_s}s"
             )
+
+    def start(
+        self,
+        timeout_s: float = 90.0,
+        model_filename: str | None = None,
+        repo_id: str | None = None,
+        role: str | None = None,
+    ) -> None:
+        """Start llama-server.exe and block until /health returns 200 or timeout expires."""
+        with self._lock:
+            if not self.launch_process(
+                model_filename=model_filename,
+                repo_id=repo_id,
+                role=role,
+            ):
+                self.wait_until_healthy(timeout_s=timeout_s)
 
     def _close_log_file(self) -> None:
         if self._log_file is not None:

@@ -6,14 +6,21 @@
   const COMFORT_FONT_PX = 11;
   const MAX_FONT_PX = 26;
   const MAX_WIDTH_EXPANSION = 1.25;
+  const NARROW_WIDTH_EXPANSION = 1.55;
   const MAX_HEIGHT_EXPANSION = 1.18;
   const PAGE_MARGIN_PX = 2;
   const EXPANDED_BORDER_PX = 1;
+  const TOOLTIP_HIDE_DELAY_MS = 180;
+  const HAS_CJK_OR_KANA_RE = /[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff\u3400-\u4dbf\uff66-\uff9f]/;
 
   const overlaysByTarget = new WeakMap();
   const tooltipPortalsByDoc = new WeakMap();
   let altListenersRegistered = false;
   let sharedMeasureCtx = null;
+
+  function isNarrowVerticalBox(boxW, boxH) {
+    return boxH / Math.max(1, boxW) > 2.2 && boxW < 140;
+  }
 
   function toTranslucentRgba(color, alpha) {
     const raw = String(color || "").trim();
@@ -236,7 +243,10 @@
   function computeControlledExpandedBox(baseBox, imgW, imgH) {
     const safeW = baseBox.x2 - baseBox.x1;
     const safeH = baseBox.y2 - baseBox.y1;
-    const maxW = Math.min(safeW * MAX_WIDTH_EXPANSION, Math.max(8, imgW - PAGE_MARGIN_PX * 2));
+    const widthFactor = isNarrowVerticalBox(safeW, safeH)
+      ? NARROW_WIDTH_EXPANSION
+      : MAX_WIDTH_EXPANSION;
+    const maxW = Math.min(safeW * widthFactor, Math.max(8, imgW - PAGE_MARGIN_PX * 2));
     const maxH = Math.min(safeH * MAX_HEIGHT_EXPANSION, Math.max(8, imgH - PAGE_MARGIN_PX * 2));
     const cx = (baseBox.x1 + baseBox.x2) / 2;
     const cy = (baseBox.y1 + baseBox.y2) / 2;
@@ -265,8 +275,8 @@
 
     const x1 = Math.ceil(ex1);
     let x2 = Math.floor(ex2);
-    if (x2 - x1 > safeW * MAX_WIDTH_EXPANSION) {
-      x2 = Math.floor(x1 + safeW * MAX_WIDTH_EXPANSION);
+    if (x2 - x1 > safeW * widthFactor) {
+      x2 = Math.floor(x1 + safeW * widthFactor);
     }
 
     const y1 = Math.ceil(ey1);
@@ -461,14 +471,15 @@
       ? clampBoxAgainstNeighbors(base, base, neighborBoxes, imgW, imgH, collisionGap)
       : base;
     const trimmed = String(text || "").trim();
+    const safeW = clampedBase.x2 - clampedBase.x1;
+    const safeH = clampedBase.y2 - clampedBase.y1;
+    const isNarrow = isNarrowVerticalBox(safeW, safeH);
 
     if (!trimmed) {
-      return { box: clampedBase, fontSizePx: 14, expanded: false };
+      return { box: clampedBase, fontSizePx: 14, expanded: false, narrow: isNarrow };
     }
 
     const ctx = measureFn ? null : getMeasureContext();
-    const safeW = clampedBase.x2 - clampedBase.x1;
-    const safeH = clampedBase.y2 - clampedBase.y1;
 
     const directComfortFont = findBestFontSize(
       trimmed,
@@ -499,13 +510,13 @@
           COMFORT_FONT_PX
         );
         if (bboxFont !== null && (directComfortFont === null || bboxFont >= directComfortFont + 2)) {
-          return { box: usableBbox, fontSizePx: bboxFont, expanded: true };
+          return { box: usableBbox, fontSizePx: bboxFont, expanded: true, narrow: isNarrow };
         }
       }
     }
 
     if (directComfortFont !== null) {
-      return { box: clampedBase, fontSizePx: directComfortFont, expanded: false };
+      return { box: clampedBase, fontSizePx: directComfortFont, expanded: false, narrow: isNarrow };
     }
 
     let expandedBox = computeControlledExpandedBox(clampedBase, imgW, imgH);
@@ -543,6 +554,7 @@
       box: expandedBox,
       fontSizePx: expFont !== null ? expFont : MIN_FONT_PX,
       expanded: didExpand,
+      narrow: isNarrow,
     };
   }
 
@@ -557,6 +569,104 @@
       cur = cur.parentNode || cur.parentElement || null;
     }
     return false;
+  }
+
+  function cancelTooltipHideTimer(state) {
+    if (state && state.hideTimer !== null) {
+      clearTimeout(state.hideTimer);
+      state.hideTimer = null;
+    }
+  }
+
+  function scheduleTooltipHide(doc, hitEl = null, delayMs = TOOLTIP_HIDE_DELAY_MS) {
+    if (!doc) return;
+    const state = tooltipPortalsByDoc.get(doc);
+    if (!state || !state.portalEl) return;
+    if (hitEl && state.activeHitEl !== hitEl) return;
+    cancelTooltipHideTimer(state);
+    state.hideTimer = setTimeout(() => {
+      state.hideTimer = null;
+      if (state.portalHovering || state.hitHovering) return;
+      hideTooltipPortal(doc, hitEl);
+    }, delayMs);
+  }
+
+  function setTooltipButtonVisible(btn, visible) {
+    if (!btn) return;
+    btn.hidden = !visible;
+    if (btn.style) {
+      btn.style.display = visible ? "" : "none";
+    }
+  }
+
+  async function copyTextToClipboard(text, doc, win) {
+    const nav =
+      win?.navigator || (typeof navigator !== "undefined" ? navigator : null);
+    if (nav?.clipboard && typeof nav.clipboard.writeText === "function") {
+      try {
+        await nav.clipboard.writeText(text);
+        return true;
+      } catch (_err) {
+        // Fallback to execCommand below.
+      }
+    }
+    if (doc && typeof doc.execCommand === "function") {
+      try {
+        const ta = doc.createElement("textarea");
+        if (ta && doc.body && typeof doc.body.appendChild === "function") {
+          ta.value = text;
+          if (ta.style) {
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+          }
+          doc.body.appendChild(ta);
+          if (typeof ta.select === "function") ta.select();
+          const ok = Boolean(doc.execCommand("copy"));
+          doc.body.removeChild(ta);
+          return ok;
+        }
+      } catch (_err) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  async function runTooltipRetranslate(state, mode, triggerBtn, defaultLabel) {
+    const ctx = state?.activeContext;
+    if (!state || !ctx || typeof ctx.onRetranslateBubble !== "function" || state.busy) {
+      return;
+    }
+    state.busy = true;
+    if (state.retryBtn) state.retryBtn.disabled = true;
+    if (state.localBtn) state.localBtn.disabled = true;
+    if (triggerBtn) triggerBtn.textContent = "Retrying...";
+    try {
+      const res = await ctx.onRetranslateBubble({
+        bubble: ctx.bubble,
+        mode,
+        original: ctx.original,
+        lang: ctx.lang,
+      });
+      const nextTranslated = String(res?.translated ?? "").trim();
+      if (nextTranslated && typeof ctx.onApplyTranslation === "function") {
+        ctx.onApplyTranslation(ctx.bubble, nextTranslated, res);
+      }
+      if (triggerBtn) triggerBtn.textContent = defaultLabel;
+    } catch (_err) {
+      if (triggerBtn) {
+        triggerBtn.textContent = "Failed";
+        setTimeout(() => {
+          if (triggerBtn.textContent === "Failed") {
+            triggerBtn.textContent = defaultLabel;
+          }
+        }, 1200);
+      }
+    } finally {
+      state.busy = false;
+      if (state.retryBtn) state.retryBtn.disabled = false;
+      if (state.localBtn) state.localBtn.disabled = false;
+    }
   }
 
   function getOrCreateTooltipPortal(doc, win) {
@@ -580,15 +690,115 @@
     const origEl = doc.createElement("div");
     origEl.className = "mlt-tooltip-portal-orig";
 
+    const actionsEl = doc.createElement("div");
+    actionsEl.className = "mlt-tooltip-actions";
+
+    const makeBtn = (action, label) => {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "mlt-tooltip-btn";
+      btn.textContent = label;
+      if (btn.dataset) btn.dataset.action = action;
+      if (typeof btn.setAttribute === "function") {
+        btn.setAttribute("data-action", action);
+      }
+      return btn;
+    };
+
+    const copyBtn = makeBtn("copy", "Copy JP");
+    const jishoBtn = makeBtn("jisho", "Jisho");
+    const retryBtn = makeBtn("retranslate", "Retry");
+    const localBtn = makeBtn("retranslate-local", "Local 18+");
+
+    actionsEl.appendChild(copyBtn);
+    actionsEl.appendChild(jishoBtn);
+    actionsEl.appendChild(retryBtn);
+    actionsEl.appendChild(localBtn);
+
     doc.body.appendChild(portalEl);
 
     state = {
       portalEl,
       enEl,
       origEl,
+      actionsEl,
+      copyBtn,
+      jishoBtn,
+      retryBtn,
+      localBtn,
       activeHitEl: null,
+      activeContext: null,
+      hideTimer: null,
+      copyTimer: null,
+      hitHovering: false,
+      portalHovering: false,
+      busy: false,
       listenersAttached: false,
     };
+
+    if (typeof portalEl.addEventListener === "function") {
+      portalEl.addEventListener("mouseenter", () => {
+        state.portalHovering = true;
+        cancelTooltipHideTimer(state);
+      });
+      portalEl.addEventListener("mouseleave", () => {
+        state.portalHovering = false;
+        scheduleTooltipHide(doc, state.activeHitEl);
+      });
+    }
+
+    if (typeof copyBtn.addEventListener === "function") {
+      copyBtn.addEventListener("click", (evt) => {
+        evt?.stopPropagation?.();
+        const orig = state.activeContext?.original;
+        if (!orig) return;
+        void copyTextToClipboard(orig, doc, state.activeContext?.win || win);
+        copyBtn.textContent = "Copied!";
+        if (state.copyTimer !== null) clearTimeout(state.copyTimer);
+        state.copyTimer = setTimeout(() => {
+          state.copyTimer = null;
+          if (copyBtn.textContent === "Copied!") {
+            copyBtn.textContent = "Copy JP";
+          }
+        }, 1200);
+      });
+    }
+
+    if (typeof jishoBtn.addEventListener === "function") {
+      jishoBtn.addEventListener("click", (evt) => {
+        evt?.stopPropagation?.();
+        const orig = state.activeContext?.original;
+        if (!orig) return;
+        const targetWin = state.activeContext?.win || win;
+        const openFn =
+          typeof targetWin?.open === "function"
+            ? targetWin.open.bind(targetWin)
+            : typeof window !== "undefined" && typeof window.open === "function"
+              ? window.open.bind(window)
+              : null;
+        if (openFn) {
+          openFn(
+            `https://jisho.org/search/${encodeURIComponent(orig)}`,
+            "_blank",
+            "noopener,noreferrer"
+          );
+        }
+      });
+    }
+
+    if (typeof retryBtn.addEventListener === "function") {
+      retryBtn.addEventListener("click", (evt) => {
+        evt?.stopPropagation?.();
+        void runTooltipRetranslate(state, "auto", retryBtn, "Retry");
+      });
+    }
+
+    if (typeof localBtn.addEventListener === "function") {
+      localBtn.addEventListener("click", (evt) => {
+        evt?.stopPropagation?.();
+        void runTooltipRetranslate(state, "local_uncensored", localBtn, "Local 18+");
+      });
+    }
 
     const w = win || doc.defaultView || (typeof window !== "undefined" ? window : null);
     if (w && typeof w.addEventListener === "function") {
@@ -649,7 +859,7 @@
     }
   }
 
-  function showTooltipPortal(doc, win, hitEl, translated, original) {
+  function showTooltipPortal(doc, win, hitEl, translated, original, extra = null) {
     const state = getOrCreateTooltipPortal(doc, win);
     if (!state) return;
 
@@ -660,15 +870,61 @@
       return;
     }
 
+    cancelTooltipHideTimer(state);
+    const switchedHit = state.activeHitEl !== hitEl;
     state.activeHitEl = hitEl;
+    state.activeContext = {
+      doc,
+      win,
+      hitEl,
+      original: origText,
+      translated: enText,
+      bubble: extra?.bubble || null,
+      lang: extra?.lang || "auto",
+      onRetranslateBubble:
+        typeof extra?.onRetranslateBubble === "function" ? extra.onRetranslateBubble : null,
+      onApplyTranslation:
+        typeof extra?.onApplyTranslation === "function" ? extra.onApplyTranslation : null,
+    };
+
+    if (switchedHit && !state.busy) {
+      if (state.copyTimer !== null) {
+        clearTimeout(state.copyTimer);
+        state.copyTimer = null;
+      }
+      if (state.copyBtn) state.copyBtn.textContent = "Copy JP";
+      if (state.retryBtn) {
+        state.retryBtn.textContent = "Retry";
+        state.retryBtn.disabled = false;
+      }
+      if (state.localBtn) {
+        state.localBtn.textContent = "Local 18+";
+        state.localBtn.disabled = false;
+      }
+    }
+
     state.enEl.textContent = enText;
     if (origText) {
       state.origEl.textContent = origText;
       if (state.origEl.parentNode !== state.portalEl) {
         state.portalEl.appendChild(state.origEl);
       }
-    } else if (state.origEl.parentNode === state.portalEl) {
-      state.portalEl.removeChild(state.origEl);
+      const hasCjk = HAS_CJK_OR_KANA_RE.test(origText);
+      const isJp = String(extra?.lang || "").toLowerCase() === "ja" || hasCjk;
+      setTooltipButtonVisible(state.copyBtn, true);
+      setTooltipButtonVisible(state.jishoBtn, hasCjk);
+      setTooltipButtonVisible(state.retryBtn, true);
+      setTooltipButtonVisible(state.localBtn, isJp);
+      if (state.actionsEl.parentNode !== state.portalEl) {
+        state.portalEl.appendChild(state.actionsEl);
+      }
+    } else {
+      if (state.origEl.parentNode === state.portalEl) {
+        state.portalEl.removeChild(state.origEl);
+      }
+      if (state.actionsEl.parentNode === state.portalEl) {
+        state.portalEl.removeChild(state.actionsEl);
+      }
     }
 
     state.portalEl.style.display = "block";
@@ -687,7 +943,11 @@
     ) {
       return;
     }
+    cancelTooltipHideTimer(state);
+    state.hitHovering = false;
+    state.portalHovering = false;
     state.activeHitEl = null;
+    state.activeContext = null;
     state.portalEl.style.display = "none";
   }
 
@@ -912,6 +1172,7 @@
 
     entry.bubbleEl.classList.toggle("mlt-bubble-dark", isDark);
     entry.bubbleEl.classList.toggle("mlt-bubble-expanded", Boolean(fit.expanded));
+    entry.bubbleEl.classList.toggle("mlt-bubble-narrow", Boolean(fit.narrow));
     entry.bubbleEl.classList.toggle("mlt-bubble-floating", isFloating);
 
     entry.bubbleEl.style.left = pct(fit.box.x1, imgW);
@@ -931,6 +1192,7 @@
       entry.bubbleEl.dataset.basePadX = String(pad.padX);
       entry.bubbleEl.dataset.basePadY = String(pad.padY);
       entry.bubbleEl.dataset.expanded = fit.expanded ? "true" : "false";
+      entry.bubbleEl.dataset.narrow = fit.narrow ? "true" : "false";
       entry.bubbleEl.dataset.regionType = String(bubble.region_type || "bubble");
     }
 
@@ -955,11 +1217,23 @@
     entry.fit = fit;
     entry.translated = translated;
     entry.original = original;
+    if (options.lang) entry.lang = options.lang;
+    if (typeof options.onRetranslateBubble === "function") {
+      entry.onRetranslateBubble = options.onRetranslateBubble;
+    }
+    if (typeof options.onApplyTranslation === "function") {
+      entry.onApplyTranslation = options.onApplyTranslation;
+    }
 
     if (entry.doc) {
       const portalState = tooltipPortalsByDoc.get(entry.doc);
       if (portalState && portalState.activeHitEl === entry.hitEl) {
-        showTooltipPortal(entry.doc, entry.win, entry.hitEl, translated, original);
+        showTooltipPortal(entry.doc, entry.win, entry.hitEl, translated, original, {
+          bubble: entry.bubble,
+          lang: entry.lang,
+          onRetranslateBubble: entry.onRetranslateBubble,
+          onApplyTranslation: entry.onApplyTranslation,
+        });
       }
     }
 
@@ -1019,19 +1293,46 @@
       fit: null,
       translated: "",
       original: "",
+      lang: options.lang || meta?.lang || "auto",
+      onRetranslateBubble:
+        typeof options.onRetranslateBubble === "function" ? options.onRetranslateBubble : null,
+      onApplyTranslation:
+        typeof options.onApplyTranslation === "function" ? options.onApplyTranslation : null,
     };
 
     if (typeof hitEl.addEventListener === "function") {
-      const onShow = () => {
-        showTooltipPortal(doc, win, hitEl, entry.translated, entry.original);
+      const show = (isHover) => {
+        const portalState = tooltipPortalsByDoc.get(doc);
+        if (portalState && isHover) portalState.hitHovering = true;
+        showTooltipPortal(doc, win, hitEl, entry.translated, entry.original, {
+          bubble: entry.bubble,
+          lang: entry.lang,
+          onRetranslateBubble: entry.onRetranslateBubble,
+          onApplyTranslation: entry.onApplyTranslation,
+        });
+        if (isHover) {
+          const nextState = tooltipPortalsByDoc.get(doc);
+          if (nextState) nextState.hitHovering = true;
+        }
       };
-      const onHide = () => {
-        hideTooltipPortal(doc, hitEl);
-      };
-      hitEl.addEventListener("mouseenter", onShow);
-      hitEl.addEventListener("focusin", onShow);
-      hitEl.addEventListener("mouseleave", onHide);
-      hitEl.addEventListener("focusout", onHide);
+      hitEl.addEventListener("mouseenter", () => show(true));
+      hitEl.addEventListener("focusin", () => show(false));
+      hitEl.addEventListener("mouseleave", () => {
+        const portalState = tooltipPortalsByDoc.get(doc);
+        if (portalState) portalState.hitHovering = false;
+        scheduleTooltipHide(doc, hitEl);
+      });
+      hitEl.addEventListener("focusout", (evt) => {
+        const portalState = tooltipPortalsByDoc.get(doc);
+        if (
+          portalState &&
+          (portalState.portalHovering ||
+            (evt?.relatedTarget && isDescendantOf(evt.relatedTarget, portalState.portalEl)))
+        ) {
+          return;
+        }
+        scheduleTooltipHide(doc, hitEl);
+      });
     }
 
     if (!applyBubbleEntryData(entry, bubble, imgW, imgH, options)) {
@@ -1168,9 +1469,15 @@
         const neighborBoxes = collectNeighborBoxes(idKey, mountedOnly);
         applyBubbleEntryData(mEntry, mEntry.bubble, imgW, imgH, {
           ...options,
+          lang: normMeta.lang,
           document: doc,
           window: win,
           neighborBoxes,
+          onApplyTranslation: (b, nextText) => {
+            if (b && mEntry.translated !== nextText) {
+              addBubble({ ...b, translated: nextText });
+            }
+          },
         });
       }
     }
@@ -1213,9 +1520,16 @@
       const neighborBoxes = collectNeighborBoxes(idKey, false);
       const entryOpts = {
         ...options,
+        lang: normMeta.lang,
         document: doc,
         window: win,
         neighborBoxes,
+        onApplyTranslation: (b, nextText) => {
+          const cur = mountedById.get(idKey);
+          if (b && (!cur || cur.translated !== nextText)) {
+            addBubble({ ...b, translated: nextText });
+          }
+        },
       };
 
       const existing = mountedById.get(idKey);
@@ -1313,6 +1627,7 @@
 
     return {
       element: session.overlayEl,
+      addBubble: session.addBubble,
       sync: session.sync,
       destroy: session.destroy,
     };
@@ -1326,6 +1641,7 @@
   const api = {
     MIN_FONT_PX,
     MIN_RESIZE_FONT_PX,
+    isNarrowVerticalBox,
     computeBoxPadding,
     computeInnerDimensions,
     measureWordWidth,

@@ -491,3 +491,26 @@ def test_monkeypatched_pid_alive_backward_compatibility(tmp_path, monkeypatch):
     monkeypatch.setattr(supervisor, "pid_alive", lambda pid: False)
     assert supervisor.live_supervisor_pid(tmp_path) is None
     assert not pid_path.exists()
+
+
+def test_supervisor_main_does_not_invoke_try_git_pull(tmp_path, monkeypatch):
+    """Startup must not block on git pull in supervisor.main()."""
+    monkeypatch.setattr(supervisor, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(supervisor, "load_config", lambda root: {"host": "127.0.0.1", "port": 8765})
+    monkeypatch.setattr(supervisor, "fetch_health", lambda cfg, timeout=1.5: None)
+    monkeypatch.setattr(supervisor, "acquire_pid_file", lambda root: True)
+    removed = []
+    monkeypatch.setattr(supervisor, "remove_pid_file", lambda root, only_if_pid=None: removed.append((root, only_if_pid)))
+    monkeypatch.setattr(supervisor.os, "chdir", lambda path: None)
+
+    def fail_git_pull(*args, **kwargs):
+        raise AssertionError("try_git_pull must not be called during supervisor.main()")
+
+    monkeypatch.setattr(supervisor, "try_git_pull", fail_git_pull)
+
+    supervised = []
+    monkeypatch.setattr(supervisor, "supervise", lambda root: supervised.append(root) or 0)
+
+    assert supervisor.main() == 0
+    assert supervised == [tmp_path]
+    assert len(removed) == 1

@@ -36,6 +36,7 @@ DEFAULT_LOCAL_MODELS: dict[str, dict[str, str]] = {
 }
 
 VALID_TRANSLATION_MODES: tuple[str, ...] = ("hybrid", "local", "gemini")
+VALID_JP_HONORIFICS: tuple[str, ...] = ("keep", "adapt")
 _SECRET_CONFIG_KEYS: frozenset[str] = frozenset({"gemini_api_key", "GEMINI_API_KEY", "api_key"})
 
 
@@ -177,6 +178,8 @@ class AppConfig:
     llm_filename_pattern: str = "*shisa-v2*Q4_K_M*.gguf"
     llm_model_path: Path | None = None
     translation_mode: str = "hybrid"
+    jp_honorifics: str = "keep"
+    gemini_stream: bool = True
     gemini_models: list[str] = field(default_factory=_default_gemini_models)
     gemini_use_vision: bool = True
     gemini_chunk_size: int = 20
@@ -201,7 +204,7 @@ class AppConfig:
     max_image_bytes: int = 25_000_000
     max_image_width: int = 2400
     max_queue_size: int = 12
-    idle_unload_minutes: int = 3
+    idle_unload_minutes: int = 12
     auto_update_enabled: bool = True
     auto_update_check_interval_sec: int = 1800
     cache_dir: Path | None = None
@@ -217,6 +220,14 @@ class AppConfig:
         self.project_root = Path(self.project_root).resolve()
         mode = str(self.translation_mode or "hybrid").strip().lower()
         self.translation_mode = mode if mode in VALID_TRANSLATION_MODES else "hybrid"
+        honorifics = str(self.jp_honorifics or "keep").strip().lower()
+        self.jp_honorifics = honorifics if honorifics in VALID_JP_HONORIFICS else "keep"
+        self.gemini_stream = bool(self.gemini_stream)
+        try:
+            idle_min = int(self.idle_unload_minutes)
+        except (TypeError, ValueError):
+            idle_min = 12
+        self.idle_unload_minutes = max(0, min(120, idle_min))
         if not self.gemini_models:
             self.gemini_models = _default_gemini_models()
         if not self.local_models:
@@ -344,6 +355,8 @@ def load_config(
         llm_filename_pattern=llm_filename_pattern,
         llm_model_path=raw.get("llm_model_path"),
         translation_mode=str(raw.get("translation_mode", "hybrid") or "hybrid"),
+        jp_honorifics=str(raw.get("jp_honorifics", "keep") or "keep"),
+        gemini_stream=bool(raw.get("gemini_stream", True)),
         gemini_models=gemini_models,
         gemini_use_vision=bool(raw.get("gemini_use_vision", True)),
         gemini_chunk_size=int(raw.get("gemini_chunk_size", 20)),
@@ -372,7 +385,7 @@ def load_config(
         max_image_bytes=int(raw.get("max_image_bytes", 25_000_000)),
         max_image_width=int(raw.get("max_image_width", 2400)),
         max_queue_size=int(raw.get("max_queue_size", 12)),
-        idle_unload_minutes=int(raw.get("idle_unload_minutes", 3)),
+        idle_unload_minutes=int(raw.get("idle_unload_minutes", 12)),
         auto_update_enabled=bool(raw.get("auto_update_enabled", True)),
         auto_update_check_interval_sec=int(raw.get("auto_update_check_interval_sec", 1800)),
         cache_dir=raw.get("cache_dir"),
@@ -400,6 +413,23 @@ def save_config_updates(updates: dict[str, Any], path: Path | None = None) -> Ap
             if mode not in VALID_TRANSLATION_MODES:
                 raise ValueError(f"Invalid translation_mode: {value!r}")
             raw[key] = mode
+        elif key == "jp_honorifics":
+            honorifics = str(value or "").strip().lower()
+            if honorifics not in VALID_JP_HONORIFICS:
+                raise ValueError(f"Invalid jp_honorifics: {value!r}")
+            raw[key] = honorifics
+        elif key == "idle_unload_minutes":
+            if isinstance(value, bool):
+                raise ValueError(f"Invalid idle_unload_minutes: {value!r}")
+            try:
+                minutes = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid idle_unload_minutes: {value!r}") from exc
+            if minutes < 0 or minutes > 120:
+                raise ValueError(f"idle_unload_minutes must be between 0 and 120, got {minutes}")
+            raw[key] = minutes
+        elif key == "gemini_stream":
+            raw[key] = bool(value)
         else:
             raw[key] = value
 

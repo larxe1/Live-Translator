@@ -354,6 +354,8 @@ def test_health_and_settings_endpoints_manage_env_without_leaking_key(
             "translation_mode": "gemini",
             "gemini_configured": True,
             "gemini_key_hint": "FAKE...9876",
+            "jp_honorifics": "keep",
+            "idle_unload_minutes": 12,
         }
         assert secret not in r1.text
         assert app.state.cfg.translation_mode == "gemini"
@@ -390,6 +392,8 @@ def test_health_and_settings_endpoints_manage_env_without_leaking_key(
             "translation_mode": "local",
             "gemini_configured": False,
             "gemini_key_hint": "",
+            "jp_honorifics": "keep",
+            "idle_unload_minutes": 12,
         }
         assert app.state.llm_lazy is False
 

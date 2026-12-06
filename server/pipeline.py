@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import defaultdict, deque
 from dataclasses import dataclass
 import gc
@@ -403,6 +404,15 @@ class TranslationPipeline:
             return raw
         return ""
 
+    def _resolve_jp_honorifics(self, jp_honorifics: str | None) -> str:
+        raw = str(
+            jp_honorifics
+            or getattr(self.cfg, "jp_honorifics", None)
+            or getattr(getattr(self.translator, "cfg", None), "jp_honorifics", None)
+            or "keep"
+        ).strip().lower()
+        return raw if raw in ("keep", "adapt") else "keep"
+
     def _should_eager_start_llm(self, translation_mode: str | None) -> bool:
         """Keep llama-server lazy when Gemini Vision can handle the request in hybrid/gemini mode."""
         can_use_gemini = getattr(self.translator, "_can_use_gemini_now", None)
@@ -441,6 +451,7 @@ class TranslationPipeline:
         include_floating: bool = True,
         series_id: str | None = None,
         translation_mode: str | None = None,
+        jp_honorifics: str | None = None,
     ) -> tuple[dict[str, str], str]:
         if len(image_bytes) > self.max_image_bytes:
             raise PayloadTooLargeError(
@@ -452,11 +463,14 @@ class TranslationPipeline:
             chapter_glossary = self.memory.get_glossary(chapter_id)
         merged_glossary = {**chapter_glossary, **(glossary or {})}
         cache_mode = self._resolve_cache_mode(translation_mode)
+        cache_honorifics = self._resolve_jp_honorifics(jp_honorifics)
         key_kwargs: dict[str, Any] = {}
         if _accepts_kwarg(self.cache.make_key, "include_floating"):
             key_kwargs["include_floating"] = include_floating
         if _accepts_kwarg(self.cache.make_key, "mode"):
             key_kwargs["mode"] = cache_mode
+        if _accepts_kwarg(self.cache.make_key, "jp_honorifics"):
+            key_kwargs["jp_honorifics"] = cache_honorifics
         cache_key = self.cache.make_key(image_bytes, lang, merged_glossary, **key_kwargs)
         return merged_glossary, cache_key
 
@@ -557,6 +571,7 @@ class TranslationPipeline:
         include_floating: bool = True,
         series_id: str | None = None,
         translation_mode: str | None = None,
+        jp_honorifics: str | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> TranslateResponse:
         cancel_ev = cancel_event if cancel_event is not None else asyncio.Event()
@@ -564,6 +579,7 @@ class TranslationPipeline:
             raise asyncio.CancelledError("Translation request cancelled")
 
         cache_mode = self._resolve_cache_mode(translation_mode)
+        cache_honorifics = self._resolve_jp_honorifics(jp_honorifics)
 
         # Re-check cache in case an identical image finished while we waited in queue.
         cached_inner = self.cache.get(cache_key)
@@ -651,6 +667,7 @@ class TranslationPipeline:
                     empty_resp,
                     include_floating=include_floating,
                     mode=cache_mode,
+                    jp_honorifics=cache_honorifics,
                 )
                 if emit is not None:
                     await emit({"type": "done", "response": empty_resp.model_dump()})
@@ -742,6 +759,7 @@ class TranslationPipeline:
                     empty_resp,
                     include_floating=include_floating,
                     mode=cache_mode,
+                    jp_honorifics=cache_honorifics,
                 )
                 if emit is not None:
                     await emit({"type": "done", "response": empty_resp.model_dump()})
@@ -864,6 +882,8 @@ class TranslationPipeline:
                 tr_kwargs["bubble_boxes"] = bubble_boxes
             if _accepts_kwarg(self.translator.translate_page, "translation_mode"):
                 tr_kwargs["translation_mode"] = translation_mode
+            if _accepts_kwarg(self.translator.translate_page, "jp_honorifics"):
+                tr_kwargs["jp_honorifics"] = cache_honorifics
             if _accepts_kwarg(self.translator.translate_page, "on_provider"):
                 tr_kwargs["on_provider"] = _on_provider
 
@@ -930,6 +950,7 @@ class TranslationPipeline:
                 response,
                 include_floating=include_floating,
                 mode=cache_mode,
+                jp_honorifics=cache_honorifics,
             )
             if emit is not None:
                 await emit({"type": "done", "response": response.model_dump()})
@@ -949,6 +970,7 @@ class TranslationPipeline:
         include_floating: bool = True,
         series_id: str | None = None,
         translation_mode: str | None = None,
+        jp_honorifics: str | None = None,
     ) -> TranslateResponse:
         """Translate all dialogue bubbles in an image, checking cache before GPU queueing."""
         merged_glossary, cache_key = self._prepare_request_context(
@@ -959,6 +981,7 @@ class TranslationPipeline:
             include_floating=include_floating,
             series_id=series_id,
             translation_mode=translation_mode,
+            jp_honorifics=jp_honorifics,
         )
         cached = self.cache.get(cache_key)
         if cached is not None:
@@ -979,6 +1002,7 @@ class TranslationPipeline:
                 include_floating=include_floating,
                 series_id=series_id,
                 translation_mode=translation_mode,
+                jp_honorifics=jp_honorifics,
                 cancel_event=cancel_ev,
             ),
             request_id=request_id,
@@ -996,6 +1020,7 @@ class TranslationPipeline:
         include_floating: bool = True,
         series_id: str | None = None,
         translation_mode: str | None = None,
+        jp_honorifics: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream translation events (status* -> meta -> bubble* -> done | error) for an image."""
         merged_glossary, cache_key = self._prepare_request_context(
@@ -1006,6 +1031,7 @@ class TranslationPipeline:
             include_floating=include_floating,
             series_id=series_id,
             translation_mode=translation_mode,
+            jp_honorifics=jp_honorifics,
         )
         cached = self.cache.get(cache_key)
         if cached is not None:
@@ -1043,6 +1069,7 @@ class TranslationPipeline:
                         include_floating=include_floating,
                         series_id=series_id,
                         translation_mode=translation_mode,
+                        jp_honorifics=jp_honorifics,
                         cancel_event=cancel_ev,
                     ),
                     request_id=request_id,
@@ -1074,6 +1101,148 @@ class TranslationPipeline:
                 except asyncio.CancelledError:
                     pass
 
+    async def retranslate_bubble(
+        self,
+        original: str,
+        lang: Literal["ja", "ko"] = "ja",
+        chapter_id: str = "default",
+        series_id: str | None = None,
+        glossary: dict[str, str] | None = None,
+        mode: Literal["auto", "gemini", "local", "local_uncensored"] = "auto",
+        jp_honorifics: str | None = None,
+        image_base64: str | None = None,
+        bbox: Box | dict[str, int] | None = None,
+        request_id: str | None = None,
+    ) -> tuple[str, str]:
+        """Retranslate a single dialogue bubble with optional cropped visual context."""
+        cleaned_original = (original or "").strip()
+        if not cleaned_original:
+            raise ValueError("Original text must not be empty")
+
+        image_bytes: bytes | None = None
+        if image_base64 is not None and image_base64.strip():
+            payload = image_base64.strip()
+            if payload.startswith("data:") and "," in payload:
+                payload = payload.split(",", 1)[1]
+            if payload:
+                max_b64_chars = int(self.max_image_bytes * 1.4) + 1024
+                if len(payload) > max_b64_chars:
+                    raise PayloadTooLargeError(
+                        f"Base64 image exceeds max_image_bytes ({self.max_image_bytes})"
+                    )
+                decoded = base64.b64decode(payload, validate=False)
+                if len(decoded) > self.max_image_bytes:
+                    raise PayloadTooLargeError(
+                        f"Decoded image ({len(decoded)} bytes) exceeds max_image_bytes ({self.max_image_bytes})"
+                    )
+                image_bytes = decoded
+
+        if _accepts_kwarg(self.memory.get_glossary, "series_id"):
+            chapter_glossary = self.memory.get_glossary(chapter_id, series_id=series_id)
+        else:
+            chapter_glossary = self.memory.get_glossary(chapter_id)
+        merged_glossary = {**chapter_glossary, **(glossary or {})}
+        resolved_honorifics = self._resolve_jp_honorifics(jp_honorifics)
+        cancel_ev = asyncio.Event()
+
+        async def _job() -> tuple[str, str]:
+            if cancel_ev.is_set():
+                raise asyncio.CancelledError("Bubble retranslation cancelled")
+
+            needs_local = mode in ("local", "local_uncensored") or (
+                mode == "auto" and self._should_eager_start_llm(None)
+            )
+            if self.ensure_llm_ready is not None and needs_local:
+                await self.ensure_llm_ready()
+
+            await self._wait_gpu_guard(cancel_ev)
+
+            pil_img: Image.Image | None = None
+            crop_img: Image.Image | None = None
+            rel_box: Box | None = None
+            try:
+                if image_bytes:
+                    with Image.open(BytesIO(image_bytes)) as opened:
+                        pil_img = opened.convert("RGB")
+                    img_w, img_h = pil_img.size
+                    if bbox is not None:
+                        bx1 = int(bbox.x1 if hasattr(bbox, "x1") else bbox["x1"])
+                        by1 = int(bbox.y1 if hasattr(bbox, "y1") else bbox["y1"])
+                        bx2 = int(bbox.x2 if hasattr(bbox, "x2") else bbox["x2"])
+                        by2 = int(bbox.y2 if hasattr(bbox, "y2") else bbox["y2"])
+                        bx1, bx2 = min(bx1, bx2), max(bx1, bx2)
+                        by1, by2 = min(by1, by2), max(by1, by2)
+                        margin = 60
+                        cx1 = max(0, bx1 - margin)
+                        cy1 = max(0, by1 - margin)
+                        cx2 = min(img_w, bx2 + margin)
+                        cy2 = min(img_h, by2 + margin)
+                        if cx2 > cx1 and cy2 > cy1:
+                            crop_img = pil_img.crop((cx1, cy1, cx2, cy2))
+                            rel_box = Box(
+                                x1=max(0, bx1 - cx1),
+                                y1=max(0, by1 - cy1),
+                                x2=max(1, min(cx2 - cx1, bx2 - cx1)),
+                                y2=max(1, min(cy2 - cy1, by2 - cy1)),
+                            )
+                        else:
+                            crop_img = pil_img
+                    else:
+                        crop_img = pil_img
+                elif bbox is not None:
+                    if isinstance(bbox, Box):
+                        rel_box = bbox
+                    else:
+                        rel_box = Box(
+                            x1=int(bbox["x1"]),
+                            y1=int(bbox["y1"]),
+                            x2=int(bbox["x2"]),
+                            y2=int(bbox["y2"]),
+                        )
+
+                if hasattr(self.translator, "translate_single_bubble"):
+                    tr_kwargs: dict[str, Any] = {}
+                    if _accepts_kwarg(self.translator.translate_single_bubble, "series_id"):
+                        tr_kwargs["series_id"] = series_id
+                    if _accepts_kwarg(self.translator.translate_single_bubble, "glossary"):
+                        tr_kwargs["glossary"] = merged_glossary
+                    if _accepts_kwarg(self.translator.translate_single_bubble, "mode"):
+                        tr_kwargs["mode"] = mode
+                    if _accepts_kwarg(self.translator.translate_single_bubble, "jp_honorifics"):
+                        tr_kwargs["jp_honorifics"] = resolved_honorifics
+                    if _accepts_kwarg(self.translator.translate_single_bubble, "image"):
+                        tr_kwargs["image"] = crop_img
+                    if _accepts_kwarg(self.translator.translate_single_bubble, "bubble_box"):
+                        tr_kwargs["bubble_box"] = rel_box
+                    if _accepts_kwarg(self.translator.translate_single_bubble, "gpu_guard"):
+                        tr_kwargs["gpu_guard"] = self.gpu_guard
+                    translated, provider = await self.translator.translate_single_bubble(
+                        cleaned_original,
+                        lang,
+                        chapter_id,
+                        **tr_kwargs,
+                    )
+                    return str(translated or ""), str(provider or "")
+
+                # Fallback for simple test-mock translators lacking translate_single_bubble
+                tr_map = await self.translator.translate_page(
+                    [(0, cleaned_original)],
+                    lang=lang,
+                    chapter_id=chapter_id,
+                    extra_glossary=merged_glossary,
+                )
+                return str(tr_map.get(0, "") or ""), str(getattr(self.translator, "last_provider", "") or "")
+            finally:
+                del crop_img, pil_img
+                await asyncio.to_thread(_cleanup_gpu_memory)
+
+        return await self.queue.enqueue(
+            priority=0,
+            fn=_job,
+            request_id=request_id,
+            cancel_event=cancel_ev,
+        )
+
     submit = translate_image
 
     def _store_cache(
@@ -1086,6 +1255,7 @@ class TranslationPipeline:
         response: TranslateResponse,
         include_floating: bool = True,
         mode: str = "",
+        jp_honorifics: str = "",
     ) -> None:
         bad_bubbles = [
             b.id
@@ -1107,6 +1277,8 @@ class TranslationPipeline:
                 key_kwargs["include_floating"] = include_floating
             if _accepts_kwarg(self.cache.make_key, "mode"):
                 key_kwargs["mode"] = mode
+            if _accepts_kwarg(self.cache.make_key, "jp_honorifics"):
+                key_kwargs["jp_honorifics"] = jp_honorifics
             resolved_key = self.cache.make_key(
                 image_bytes,
                 resolved_lang,

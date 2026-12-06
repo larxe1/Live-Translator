@@ -45,6 +45,7 @@ class TranslateRequest(BaseModel):
     include_floating: bool = False
     series_id: str | None = None
     translation_mode: str | None = None
+    jp_honorifics: str | None = None
 
 
 class TranslateResponse(BaseModel):
@@ -77,6 +78,8 @@ class HealthResponse(BaseModel):
     has_remote: bool = False
     update_available: bool = False
     translation_mode: str = "hybrid"
+    jp_honorifics: str = "keep"
+    idle_unload_minutes: int = 12
     gemini_configured: bool = False
     gemini_key_hint: str = ""
     active_local_model: str = ""
@@ -85,11 +88,13 @@ class HealthResponse(BaseModel):
 
 
 class SettingsUpdateRequest(BaseModel):
-    """Request payload to update translation mode or Gemini API key safely."""
+    """Request payload to update translation mode, honorifics, idle unload, or Gemini API key safely."""
 
     translation_mode: str | None = None
     gemini_api_key: str | None = None
     clear_gemini_api_key: bool = False
+    jp_honorifics: str | None = None
+    idle_unload_minutes: int | None = None
 
 
 class SettingsUpdateResponse(BaseModel):
@@ -99,6 +104,29 @@ class SettingsUpdateResponse(BaseModel):
     translation_mode: str = "hybrid"
     gemini_configured: bool = False
     gemini_key_hint: str = ""
+    jp_honorifics: str = "keep"
+    idle_unload_minutes: int = 12
+
+
+class RetranslateBubbleRequest(BaseModel):
+    """Request payload to retranslate a single dialogue bubble."""
+
+    original: str
+    lang: Literal["ja", "ko"] = "ja"
+    chapter_id: str = "default"
+    series_id: str | None = None
+    glossary: dict[str, str] = Field(default_factory=dict)
+    mode: Literal["auto", "gemini", "local", "local_uncensored"] = "auto"
+    jp_honorifics: Literal["keep", "adapt"] | None = None
+    image_base64: str | None = None
+    bbox: Box | None = None
+
+
+class RetranslateBubbleResponse(BaseModel):
+    """Single-bubble retranslation response."""
+
+    translated: str
+    provider: str = ""
 
 
 class UpdateStatusResponse(BaseModel):

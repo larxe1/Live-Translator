@@ -292,22 +292,72 @@ class BubbleDetector:
             self._processor = AutoImageProcessor.from_pretrained(self.model_id)
 
         _notify("loading_weights", "Loading detector weights")
+        target_dtype = torch.float16 if use_cuda else torch.float32
+
+        def _load_model(*, local_only: bool, dtype_val: Any) -> Any:
+            try:
+                return AutoModelForObjectDetection.from_pretrained(
+                    self.model_id,
+                    local_files_only=local_only,
+                    low_cpu_mem_usage=True,
+                    torch_dtype=dtype_val,
+                )
+            except TypeError:
+                try:
+                    return AutoModelForObjectDetection.from_pretrained(
+                        self.model_id,
+                        local_files_only=local_only,
+                        low_cpu_mem_usage=True,
+                        dtype=dtype_val,
+                    )
+                except TypeError:
+                    return AutoModelForObjectDetection.from_pretrained(
+                        self.model_id,
+                        local_files_only=local_only,
+                    )
+
+        def _load_with_offline_fallback(dtype_val: Any) -> Any:
+            try:
+                return _load_model(local_only=True, dtype_val=dtype_val)
+            except OSError:
+                return _load_model(local_only=False, dtype_val=dtype_val)
+
+        loaded_fp16 = False
         try:
-            model = AutoModelForObjectDetection.from_pretrained(self.model_id, local_files_only=True)
-        except OSError:
-            model = AutoModelForObjectDetection.from_pretrained(self.model_id)
+            model = _load_with_offline_fallback(target_dtype)
+            loaded_fp16 = use_cuda
+        except Exception:
+            if not use_cuda:
+                raise
+            model = _load_with_offline_fallback(torch.float32)
+            loaded_fp16 = False
 
         _notify("moving_to_gpu", "Moving detector to GPU")
         model.eval()
-        model.to(self._runtime_device)
-
-        if use_cuda:
-            try:
-                model.half()
-                self._use_fp16 = True
-            except Exception:
+        try:
+            model.to(self._runtime_device)
+        except Exception:
+            if not use_cuda:
+                raise
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self._runtime_device = "cpu"
+            loaded_fp16 = False
+            if hasattr(model, "float"):
                 model.float()
-                self._use_fp16 = False
+            model.to("cpu")
+
+        if self._runtime_device.startswith("cuda") and loaded_fp16:
+            if hasattr(model, "half"):
+                try:
+                    model.half()
+                    self._use_fp16 = True
+                except Exception:
+                    if hasattr(model, "float"):
+                        model.float()
+                    self._use_fp16 = False
+            else:
+                self._use_fp16 = True
         else:
             self._use_fp16 = False
 

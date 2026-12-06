@@ -11,6 +11,7 @@ import sqlite3
 from server.cache import CACHE_KEY_VERSION, TranslationCache
 from server.config import (
     AppConfig,
+    VALID_JP_HONORIFICS,
     enforce_d_drive_env,
     get_gemini_api_key,
     load_config,
@@ -104,7 +105,9 @@ def test_enforce_d_drive_env_sets_all_caches_under_project_root(tmp_path: Path, 
     assert cfg.max_image_bytes == 25_000_000
     assert cfg.max_image_width == 2400
     assert cfg.max_queue_size == 12
-    assert cfg.idle_unload_minutes == 3
+    assert cfg.idle_unload_minutes == 12
+    assert cfg.jp_honorifics == "keep"
+    assert cfg.gemini_stream is True
 
 
 def test_repo_config_json_has_hybrid_and_multimodel_defaults() -> None:
@@ -132,7 +135,9 @@ def test_repo_config_json_has_hybrid_and_multimodel_defaults() -> None:
     assert cfg.max_context_pairs == 6
     assert cfg.gpu_min_free_vram_mb == 650
     assert cfg.gpu_llama_headroom_mb == 550
-    assert cfg.idle_unload_minutes == 3
+    assert cfg.idle_unload_minutes == 12
+    assert cfg.jp_honorifics == "keep"
+    assert cfg.gemini_stream is True
     assert TranslateRequest(image_base64="abc").include_floating is False
 
 
@@ -529,3 +534,75 @@ def test_cache_v7_strict_en_rejects_and_purges_spanish_rows(tmp_path: Path) -> N
     hit = reopened.get(good_key)
     assert hit is not None
     assert hit.bubbles[0].translated == "Let's meet at the café with my fiancé!"
+
+
+def test_jp_honorifics_and_idle_unload_config_validation(tmp_path: Path) -> None:
+    import pytest
+
+    assert VALID_JP_HONORIFICS == ("keep", "adapt")
+
+    # AppConfig normalizes/clamps out-of-range values cleanly
+    cfg = AppConfig(project_root=tmp_path, jp_honorifics="INVALID", idle_unload_minutes=999)
+    assert cfg.jp_honorifics == "keep"
+    assert cfg.idle_unload_minutes == 120
+
+    cfg_neg = AppConfig(project_root=tmp_path, jp_honorifics="Adapt", idle_unload_minutes=-5)
+    assert cfg_neg.jp_honorifics == "adapt"
+    assert cfg_neg.idle_unload_minutes == 0
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text('{"port": 8765}\n', encoding="utf-8")
+
+    # save_config_updates accepts valid boundaries (0, 120, keep, adapt)
+    updated = save_config_updates(
+        {"jp_honorifics": "Adapt", "idle_unload_minutes": 0, "gemini_stream": False},
+        path=cfg_path,
+    )
+    assert updated.jp_honorifics == "adapt"
+    assert updated.idle_unload_minutes == 0
+    assert updated.gemini_stream is False
+
+    updated2 = save_config_updates({"idle_unload_minutes": 120}, path=cfg_path)
+    assert updated2.idle_unload_minutes == 120
+
+    # Invalid values raise ValueError
+    with pytest.raises(ValueError):
+        save_config_updates({"jp_honorifics": "strip"}, path=cfg_path)
+    with pytest.raises(ValueError):
+        save_config_updates({"idle_unload_minutes": -1}, path=cfg_path)
+    with pytest.raises(ValueError):
+        save_config_updates({"idle_unload_minutes": 121}, path=cfg_path)
+    with pytest.raises(ValueError):
+        save_config_updates({"idle_unload_minutes": True}, path=cfg_path)
+
+
+def test_cache_jp_honorifics_isolation_and_legacy_keep_compatibility(tmp_path: Path) -> None:
+    cache = TranslationCache(tmp_path / "honorifics.db", max_entries=20)
+    img = b"same-manga-page"
+
+    key_legacy = cache.make_key(img, "ja", {"藍星": "Ranshin"}, include_floating=True, mode="hybrid")
+    key_keep = cache.make_key(
+        img,
+        "ja",
+        {"藍星": "Ranshin"},
+        include_floating=True,
+        mode="hybrid",
+        jp_honorifics="keep",
+    )
+    key_adapt = cache.make_key(
+        img,
+        "ja",
+        {"藍星": "Ranshin"},
+        include_floating=True,
+        mode="hybrid",
+        jp_honorifics="adapt",
+    )
+
+    assert key_legacy == key_keep
+    assert key_adapt != key_keep
+
+    cache.put(key_keep, _sample_response("Masaki-kun..."))
+    cache.put(key_adapt, _sample_response("Masaki..."))
+
+    assert cache.get(key_legacy).bubbles[0].translated == "Masaki-kun..."
+    assert cache.get(key_adapt).bubbles[0].translated == "Masaki..."
